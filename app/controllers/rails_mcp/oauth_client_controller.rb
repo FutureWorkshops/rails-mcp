@@ -133,19 +133,25 @@ module RailsMcp
       redirect_to "#{self.class.authorize_url}?#{query}", allow_other_host: true
     end
 
+    # Every outcome is recorded as a RailsMcp::LoginActivity (see
+    # record_login_activity).
     def callback
       unless RailsMcp::OauthState.valid?(session.delete(self.class.state_session_key), params[:state])
+        record_login_activity(success: false, failure_reason: "invalid_state")
         return redirect_to root_path, alert: "Invalid SSO state. Please try again."
       end
 
       if params[:error].present?
         Rails.logger.warn("#{self.class.name} sign-in refused by the identity provider: #{params[:error].to_s.first(100)}")
+        record_login_activity(success: false, failure_reason: "provider_error")
         return redirect_to root_path, alert: SIGN_IN_FAILED
       end
 
       tokens   = exchange_code(params[:code])
       identity = fetch_userinfo(tokens.fetch(:access_token))
+      @login_email = identity["email"] if identity.is_a?(Hash)
       user     = upsert_user(identity)
+      @login_user = user
 
       # Same standing check as the consent screen and every refresh, so
       # somebody the IdP lets sign in but who belongs to no organisation (or
@@ -156,12 +162,14 @@ module RailsMcp
       if outcome == :inactive
         RailsMcp::IdentityCheck.deactivate!(user, reason: "sign-in#{" (#{standing.reason})" if standing&.reason}")
         reset_session
+        record_login_activity(success: false, failure_reason: "inactive")
         return redirect_to root_path, alert: "Your account no longer gives you access to #{RailsMcp.config.display_name}."
       end
 
       return_to = session[:return_to]
       reset_session
       RailsMcp::Authentication.start_session(session, user)
+      record_login_activity(success: true)
 
       redirect_to safe_return_to(return_to) || after_sign_in_path,
                   notice: "Signed in as #{user.email}."
@@ -169,10 +177,29 @@ module RailsMcp
       # The detail (which can quote an upstream response body) goes to the
       # log, never to the person signing in.
       Rails.logger.error("#{self.class.name} callback failed: #{e.class}: #{e.message}")
+      record_login_activity(success: false, failure_reason: "callback_error")
       redirect_to root_path, alert: SIGN_IN_FAILED
     end
 
     private
+
+    # The sign-in history must never stop a sign-in, so a write that fails is
+    # reported and dropped. Only the exception's class is logged.
+    def record_login_activity(success:, failure_reason: nil)
+      return unless RailsMcp.config.record_login_activity
+
+      RailsMcp::LoginActivity.record!(
+        success:        success,
+        failure_reason: failure_reason,
+        email:          @login_email,
+        user:           (@login_user if @login_user&.persisted?),
+        context:        "#{controller_path}##{action_name}",
+        request:        request
+      )
+    rescue StandardError => e
+      Rails.error.report(e, handled: true, context: { rails_mcp: "login activity not recorded" })
+      Rails.logger.warn("#{self.class.name} sign-in not recorded: #{e.class}")
+    end
 
     # Where to land after a successful sign-in if no return_to was stashed.
     # Override in subclasses if /connections isn't the right default.

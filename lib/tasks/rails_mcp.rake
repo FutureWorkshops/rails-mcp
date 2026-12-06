@@ -26,8 +26,9 @@ namespace :rails_mcp do
 
   # The one command Heroku Scheduler runs, so new daily work joins here
   # without anyone editing the Scheduler job. Exits non-zero when the report
-  # fails, which Scheduler's logs show; the purge has still run.
-  desc "The engine's daily housekeeping, for Heroku Scheduler: send the usage report to Groundwork and purge old tool calls"
+  # fails, which Scheduler's logs show; the purges have still run. An error in
+  # a purge raises, which also exits non-zero.
+  desc "The engine's daily housekeeping, for Heroku Scheduler: send the usage report to Groundwork and purge old tool calls and sign-in history"
   task daily: :environment do
     case RailsMcp::UsageReportJob.perform_now
     when :sent then puts "Usage report sent."

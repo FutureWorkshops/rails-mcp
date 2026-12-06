@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_07_100000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_06_100000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -39,6 +39,22 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_07_100000) do
     t.index ["user_id", "external_id"], name: "index_connections_on_user_id_and_external_id", unique: true
     t.index ["user_id", "type"], name: "index_connections_on_user_id_and_type"
     t.index ["user_id"], name: "index_connections_on_user_id"
+  end
+
+  create_table "mcp_login_activities", force: :cascade do |t|
+    t.string "strategy", null: false
+    t.boolean "success", null: false
+    t.string "failure_reason"
+    t.string "identity_digest"
+    t.bigint "user_id"
+    t.string "context"
+    t.string "ip"
+    t.text "user_agent"
+    t.datetime "created_at", null: false
+    t.index ["created_at"], name: "index_mcp_login_activities_on_created_at"
+    t.index ["identity_digest", "created_at"], name: "index_mcp_login_activities_on_identity_digest_and_created_at"
+    t.index ["ip", "created_at"], name: "index_mcp_login_activities_on_ip_and_created_at"
+    t.index ["user_id"], name: "index_mcp_login_activities_on_user_id"
   end
 
   create_table "mcp_tool_calls", force: :cascade do |t|
@@ -115,6 +131,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_07_100000) do
   end
 
   add_foreign_key "connections", "users"
+  add_foreign_key "mcp_login_activities", "users", on_delete: :cascade
   add_foreign_key "mcp_tool_calls", "accounts", on_delete: :nullify
   add_foreign_key "mcp_tool_calls", "users", on_delete: :cascade
   add_foreign_key "oauth_access_grants", "oauth_applications", column: "application_id"

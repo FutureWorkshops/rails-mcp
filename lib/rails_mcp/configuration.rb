@@ -8,7 +8,16 @@ module RailsMcp
                 :trusted_redirect_hosts, :refresh_token_idle_days, :identity_status,
                 :allowed_redirect_hosts, :session_lifetime, :on_user_deactivated,
                 :mcp_max_body_bytes, :record_tool_calls, :usage_reporter, :tool_call_retention,
-                :report_tool_errors
+                :report_tool_errors, :record_login_activity
+
+    # Record every SSO sign-in attempt, successful or not
+    # (RailsMcp::LoginActivity): the outcome, a keyed digest of the email
+    # address (never the address), the user when known, IP address and user
+    # agent. Kept 90 days. Switching it off stops new rows; the daily purge
+    # still clears old ones.
+    def record_login_activity
+      defined?(@record_login_activity) ? @record_login_activity : true
+    end
 
     # Report tool failures that tool_error_handler doesn't map (and that
     # aren't ArgumentError) through Rails.error, so they reach the host's
