@@ -18,10 +18,17 @@ module RailsMcp
       register_per_ip:        { limit: 5,   period: 15 * 60 },   # /oauth/register
       mcp_per_token:          { limit: 120, period: 60 },        # POST /mcp by access token
       mcp_per_ip:             { limit: 300, period: 60 },        # POST /mcp by IP (fallback)
-      basecamp_connect_per_ip: { limit: 30, period: 60 }         # GET /basecamp/connect, host-side
+      basecamp_connect_per_ip: { limit: 30, period: 60 },        # GET /basecamp/connect, host-side
+      sso_callback_per_ip:    { limit: 30, period: 60 }          # GET /groundwork/callback, host-side
     }.freeze
 
-    def self.apply!(**overrides)
+    # Where hosts route RailsMcp::OauthClientController#callback. Every hit
+    # writes a RailsMcp::LoginActivity row, even with no valid state, so it
+    # is throttled to bound what an unauthenticated client can write. Pass
+    # `sso_callback_path:` if a host routes it elsewhere.
+    SSO_CALLBACK_PATH = "/groundwork/callback".freeze
+
+    def self.apply!(sso_callback_path: SSO_CALLBACK_PATH, **overrides)
       limits = DEFAULTS.merge(overrides)
 
       throttle("rails_mcp/oauth/register by ip", **limits[:register_per_ip]) do |req|
@@ -41,6 +48,9 @@ module RailsMcp
         req.ip if req.post? && req.path == "/mcp"
       end
 
+      throttle("rails_mcp/sso callback by ip", **limits[:sso_callback_per_ip]) do |req|
+        req.ip if (req.get? || req.head?) && req.path == sso_callback_path
+      end
 
       true
     end

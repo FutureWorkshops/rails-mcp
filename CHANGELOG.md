@@ -10,6 +10,7 @@ Backward compatible: hosts upgrade by bumping the tag. One new migration, which 
 - Sign-in history. `RailsMcp::OauthClientController#callback` records every sign-in attempt in a new `mcp_login_activities` table (`RailsMcp::LoginActivity`): success, or `invalid_state`, `provider_error`, `inactive` or `callback_error`; a keyed HMAC-SHA256 digest of the email address from userinfo, never the address; the user when known; the IP address; the user agent cut to 500 characters. Modelled on Groundwork's sign-in history (FutureWorkshops/Groundwork#91), without the `authtrail` gem. Nothing the person signing in sees has changed, and the failure reason never reaches a response or a log line. A failed write is reported through `Rails.error` and never stops a sign-in. See README, **Sign-in history**.
 - `config.record_login_activity` (default `true`) switches the recording off.
 - `RailsMcp::LoginActivity.for_email(address)` finds an address's rows, newest first.
+- `RailsMcp::RackAttackDefaults.apply!` throttles `GET /groundwork/callback` to 30 a minute per IP (`sso_callback_per_ip`), since every hit writes a row even with no valid state. Over the limit gets 429 and nothing is recorded. A host routing its callback elsewhere passes `sso_callback_path:`; the FW hosts all use `/groundwork/callback`.
 
 ### Changed
 - `bin/rails rails_mcp:daily` (through `RailsMcp::UsageReportJob`) also deletes sign-in history older than 90 days. It still exits non-zero when the usage report fails.

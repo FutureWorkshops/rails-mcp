@@ -184,7 +184,7 @@ Every SSO sign-in attempt, successful or not, is recorded in `mcp_login_activiti
 | `ip`, `user_agent` | The whole IP address, and the user agent cut to 500 characters. No referrer, no location. |
 | `created_at` | When. |
 
-`failure_reason` is for operators: it never reaches the person signing in or a log line, and nothing the person sees has changed. A failed write is reported through `Rails.error`, logged by exception class only, and never stops the sign-in. `config.record_login_activity = false` switches recording off.
+`failure_reason` is for operators: it never reaches the person signing in or a log line, and nothing the person sees has changed. A failed write is reported through `Rails.error`, logged by exception class only, and never stops the sign-in. `config.record_login_activity = false` switches recording off. The callback answers before checking anything, so `RailsMcp::RackAttackDefaults.apply!` throttles it to 30 requests a minute per IP, which bounds what an unauthenticated client can write; a throttled request is refused with 429 and not recorded.
 
 Rows older than 90 days are deleted by the daily housekeeping (`bin/rails rails_mcp:daily`, through `RailsMcp::UsageReportJob`), so a host without the Heroku Scheduler job keeps them indefinitely.
 
@@ -238,6 +238,7 @@ Rack::Attack.safelist("allow /up") { |req| req.path == "/up" }
 Defaults (override by passing kwargs to `apply!`):
 - `POST /oauth/register` — 5 per 15 min per IP
 - `POST /mcp` — 120/min per token + 300/min per IP (fallback)
+- `GET /groundwork/callback` (the SSO callback, which records a sign-in on every hit) — 30/min per IP. A host that routes its callback elsewhere passes `sso_callback_path: "/other/callback"`.
 
 **Error monitoring:** the engine doesn't ship an error reporter. Wire one up in the host as part of project setup — [Sentry](https://docs.sentry.io/platforms/ruby/guides/rails/) is the recommended choice. Add `gem "sentry-rails"` to the host Gemfile and configure it in an initializer. Be mindful of what reaches the reporter: scrub bearer tokens and other secrets (Sentry's `config.before_send` / `send_default_pii = false`) so request data and breadcrumbs don't leak credentials.
 
