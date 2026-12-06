@@ -2,6 +2,25 @@
 
 All notable changes to the `rails_mcp` engine. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the engine uses [Semantic Versioning](https://semver.org): see README, **Versioning**. Hosts pin a release tag (`tag: "vX.Y.Z"`), never `branch: "main"`.
 
+## [1.5.0] - 2026-12-06
+
+Backward compatible: hosts upgrade by bumping the tag. One new migration, which the release phase (`release: bin/rails db:migrate`) applies on deploy.
+
+### Added
+- Sign-in history. `RailsMcp::OauthClientController#callback` records every sign-in attempt in a new `mcp_login_activities` table (`RailsMcp::LoginActivity`): success, or `invalid_state`, `provider_error`, `inactive` or `callback_error`; a keyed HMAC-SHA256 digest of the email address from userinfo, never the address; the user when known; the IP address; the user agent cut to 500 characters. Modelled on Groundwork's sign-in history (FutureWorkshops/Groundwork#91), without the `authtrail` gem. Nothing the person signing in sees has changed, and the failure reason never reaches a response or a log line. A failed write is reported through `Rails.error` and never stops a sign-in. See README, **Sign-in history**.
+- `config.record_login_activity` (default `true`) switches the recording off.
+- `RailsMcp::LoginActivity.for_email(address)` finds an address's rows, newest first.
+- `RailsMcp::RackAttackDefaults.apply!` throttles `GET /groundwork/callback` to 30 a minute per IP (`sso_callback_per_ip`), since every hit writes a row even with no valid state. Over the limit gets 429 and nothing is recorded. A host routing its callback elsewhere passes `sso_callback_path:`; the FW hosts all use `/groundwork/callback`.
+
+### Changed
+- `bin/rails rails_mcp:daily` (through `RailsMcp::UsageReportJob`) also deletes sign-in history older than 90 days. It still exits non-zero when the usage report fails.
+
+### Upgrading
+
+- **Privacy terms first.** Hosts now keep sign-in IP addresses and user agents for 90 days. Make sure the terms that describe what hosts keep say so before deploying, or set `c.record_login_activity = false` in `config/initializers/rails_mcp.rb`.
+- **Check the daily Heroku Scheduler job** (`heroku addons:open scheduler -a <app>`) runs `bin/rails rails_mcp:daily`. Without it sign-in history is never deleted. `"$(bundle show rails_mcp)/script/heroku-schedule-daily" <app>` adds one.
+- A host that overrides `callback` in its SSO controller without calling `super` records nothing.
+
 ## [1.4.0] - 2026-11-17
 
 Backward compatible: hosts upgrade by bumping the tag. Hosts with an error reporter (Sentry) will start receiving tool failures they weren't seeing before.
@@ -169,6 +188,8 @@ Tagged after the fact at `c52c3d3`, the commit the FW MCP hosts ran in October 2
 
 First tagged version: the MCP JSON-RPC dispatcher at `POST /mcp`, the Doorkeeper OAuth provider with RFC 7591 dynamic client registration, RFC 8414 and RFC 9728 discovery documents, the `Account` / `User` / `Connection` identity model, `RailsMcp::BaseTool` and `Registry`, `RackAttackDefaults`, and the `rails_mcp:install` generator.
 
+[1.5.0]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.2.0...v1.2.1

@@ -9,6 +9,8 @@ RSpec.describe "Rack::Attack defaults", type: :request do
       register_per_ip:        { limit: 2, period: 60 },
       mcp_per_token:          { limit: 2, period: 60 },
       mcp_per_ip:             { limit: 100, period: 60 },
+      sso_callback_per_ip:    { limit: 2, period: 60 },
+      sso_callback_path:      "/test_sso/callback"
     )
   end
 
@@ -64,6 +66,28 @@ RSpec.describe "Rack::Attack defaults", type: :request do
       2.times { post "/mcp", params: body, headers: headers }
       post "/mcp", params: body, headers: headers
       expect(response).to have_http_status(:too_many_requests)
+    end
+  end
+
+  describe "GET the SSO callback" do
+    def hit(ip)
+      get "/test_sso/callback", params: { state: "forged" }, headers: { "REMOTE_ADDR" => ip }
+    end
+
+    it "throttles per IP, before anything is recorded" do
+      2.times { hit("1.2.3.4") }
+      expect(RailsMcp::LoginActivity.count).to eq(2)
+
+      hit("1.2.3.4")
+      expect(response).to have_http_status(:too_many_requests)
+      expect(RailsMcp::LoginActivity.count).to eq(2)
+
+      hit("9.9.9.9")
+      expect(response).to have_http_status(:redirect)
+    end
+
+    it "targets /groundwork/callback by default" do
+      expect(RailsMcp::RackAttackDefaults::SSO_CALLBACK_PATH).to eq("/groundwork/callback")
     end
   end
 end

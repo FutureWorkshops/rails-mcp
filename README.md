@@ -18,7 +18,7 @@ To add the engine to an app you've already created, use the install generator di
 ```sh
 # In a fresh Rails app, after adding the engine to the Gemfile pinned to a
 # release tag (see Versioning):
-#   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.4.0"
+#   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.5.0"
 bundle install
 bin/rails generate rails_mcp:install <Provider>
 ```
@@ -33,7 +33,7 @@ The full walkthrough lives at [`BUILDING_A_HOST.md`](BUILDING_A_HOST.md). This R
 - **OAuth provider** via Doorkeeper, plus RFC 7591 dynamic client registration at `POST /oauth/register`.
 - **RFC 8414 + RFC 9728 discovery documents** under `/.well-known/...`.
 - **Identity model**: `RailsMcp::Account` (mirrored from the identity provider, preferring the user's home account), `User`, `Connection` (STI parent for host-specific concrete subclasses). There is no workspace setup, team management or invitation flow: accounts and membership come from Groundwork.
-- **Authentication** controller concern and the `RailsMcp::OauthClientController` SSO base class.
+- **Authentication** controller concern and the `RailsMcp::OauthClientController` SSO base class, which records every sign-in attempt (`RailsMcp::LoginActivity`).
 - **`RailsMcp::BaseTool`** framework for host-specific MCP tools, with `RailsMcp::Registry` for discovery. Name tools **kebab-case, verb-first** (`list-todos`, `create-card`, `update-todo`) — the base class derives each tool's read-only / idempotent / destructive annotation from the leading verb, so correctly-named tools need no annotation code.
 - **Defaults helpers**: `RailsMcp::RackAttackDefaults.apply!`.
 
@@ -49,7 +49,7 @@ Hosts pin the engine **by tag**, never by branch:
 
 ```ruby
 # Gemfile
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.4.0"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.5.0"
 ```
 
 `branch: "main"` (or no ref at all) means whatever was last merged reaches production on the host's next `bundle update`, unreviewed by the host and with no record of which engine a deploy ran. A tag makes each engine upgrade a deliberate, reviewable Gemfile change in the host. To upgrade, read the CHANGELOG entries between your tag and the new one, follow any "Upgrading" steps, bump the tag and run `bundle update rails_mcp`.
@@ -60,7 +60,7 @@ Releasing: merge the release PR (it bumps `lib/rails_mcp/version.rb` and `RAILS_
 
 ```ruby
 # Gemfile (pin to a release tag, see Versioning)
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.4.0"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.5.0"
 
 # config/routes.rb
 mount RailsMcp::Engine => "/"
@@ -170,6 +170,33 @@ People go as their Groundwork id and organisations as the mirrored Groundwork ac
 
 The script adds the Scheduler add-on if it's missing and a job at 02:30 UTC on a Basic dyno, and leaves an app that already has one alone. `rails_mcp:daily` is the engine's daily housekeeping, so later daily work joins it without the Scheduler job changing; it exits non-zero when the report fails. Hosts running Solid Queue get the same from the `recurring.yml` entry the generator writes. Without either, calls are recorded and purged locally but never reach Groundwork, and its `/analytics/mcp` shows the host as not reporting.
 
+### Sign-in history
+
+Every SSO sign-in attempt, successful or not, is recorded in `mcp_login_activities` (`RailsMcp::LoginActivity`) by `RailsMcp::OauthClientController#callback`, so each host keeps its own record of who signed in and from where. One row per attempt:
+
+| Column | What it holds |
+|---|---|
+| `success` | Whether the person was signed in. |
+| `failure_reason` | For a failure: `invalid_state` (missing or forged SSO state), `provider_error` (the identity provider sent `error`), `inactive` (the standing check says they have left) or `callback_error` (the token exchange, userinfo or the user upsert failed). |
+| `identity_digest` | HMAC-SHA256 of the lower-cased email address from userinfo, keyed from the host's `secret_key_base`. Never the address itself. Empty when the attempt failed before userinfo. |
+| `user_id` | The local user, when known. Rows are deleted with the user. |
+| `strategy`, `context` | `sso`, and the controller and action (`groundwork_oauth#callback`). |
+| `ip`, `user_agent` | The whole IP address, and the user agent cut to 500 characters. No referrer, no location. |
+| `created_at` | When. |
+
+`failure_reason` is for operators: it never reaches the person signing in or a log line, and nothing the person sees has changed. A failed write is reported through `Rails.error`, logged by exception class only, and never stops the sign-in. `config.record_login_activity = false` switches recording off. The callback answers before checking anything, so `RailsMcp::RackAttackDefaults.apply!` throttles it to 30 requests a minute per IP, which bounds what an unauthenticated client can write; a throttled request is refused with 429 and not recorded.
+
+Rows older than 90 days are deleted by the daily housekeeping (`bin/rails rails_mcp:daily`, through `RailsMcp::UsageReportJob`), so a host without the Heroku Scheduler job keeps them indefinitely.
+
+There is no admin page. Read it from a console:
+
+```ruby
+RailsMcp::LoginActivity.for_email("jo@example.com").limit(20)   # one address, newest first
+RailsMcp::LoginActivity.where(success: false, created_at: 1.day.ago..).group(:failure_reason, :ip).count
+```
+
+Groundwork records every attempt at the identity provider as well. What a host adds is its own callback outcomes and the IP address that completed the sign-in. Since 1.5.0 the hosts keep IP addresses, so the terms that describe what hosts keep must say so.
+
 ### The MCP endpoint
 
 `POST /mcp` never lets Rails parse the JSON body into params: the body is parsed only after the bearer token is checked, so an unauthenticated request costs nothing in proportion to its size. Bodies over `config.mcp_max_body_bytes` (default 1 MB) get 413 before anything else. An access token in the query string (`?access_token=`, `?bearer_token=`) is refused with 400, whatever the host's `access_token_methods`; send it in the `Authorization` header.
@@ -190,6 +217,7 @@ The engine handles the protocol-level security; the host owns the runtime enviro
 | OAuth scope enforcement per tool | Read-only tools (`readOnlyHint: true`) require `:read`; everything else requires `:write`. Before-action accepts either; per-tool check refines. | `app/controllers/rails_mcp/mcp_controller.rb` |
 | Doorkeeper authorize CSRF / PKCE | Doorkeeper config in the host's initializer pins `pkce_code_challenge_methods %w[S256]`; engine ships the matching base controller. | host `config/initializers/doorkeeper.rb` + `app/controllers/rails_mcp/oauth_base_controller.rb` |
 | HEAD/GET verb confusion | `Authentication` concern stashes `session[:return_to]` on both verbs. | `app/controllers/concerns/rails_mcp/authentication.rb` |
+| Sign-in history | Every SSO sign-in attempt, with its outcome, a keyed digest of the email address (never the address), the user when known, the IP address and user agent. Kept 90 days. See **Sign-in history**. | `app/models/rails_mcp/login_activity.rb`, `app/controllers/rails_mcp/oauth_client_controller.rb` |
 | OAuth key log redaction | `:access_token`, `:refresh_token`, `:client_secret`, `:authorization`, `:bearer`, `:code` are auto-appended to `config.filter_parameters` at boot. | `lib/rails_mcp/engine.rb` (`OAUTH_FILTER_PARAMETERS`) |
 
 ### Opt-in helpers — host calls them, engine provides them
@@ -210,6 +238,7 @@ Rack::Attack.safelist("allow /up") { |req| req.path == "/up" }
 Defaults (override by passing kwargs to `apply!`):
 - `POST /oauth/register` — 5 per 15 min per IP
 - `POST /mcp` — 120/min per token + 300/min per IP (fallback)
+- `GET /groundwork/callback` (the SSO callback, which records a sign-in on every hit) — 30/min per IP. A host that routes its callback elsewhere passes `sso_callback_path: "/other/callback"`.
 
 **Error monitoring:** the engine doesn't ship an error reporter. Wire one up in the host as part of project setup — [Sentry](https://docs.sentry.io/platforms/ruby/guides/rails/) is the recommended choice. Add `gem "sentry-rails"` to the host Gemfile and configure it in an initializer. Be mindful of what reaches the reporter: scrub bearer tokens and other secrets (Sentry's `config.before_send` / `send_default_pii = false`) so request data and breadcrumbs don't leak credentials.
 
@@ -245,7 +274,7 @@ Required environment variables for a host using this engine on Heroku:
 - `APP_HOST` — public hostname (required by mailer + DNS rebinding protection; the host's `production.rb` calls `ENV.fetch("APP_HOST")` and will fail boot if missing)
 - `DATABASE_URL` — provided by the Heroku Postgres add-on
 - `SOLID_QUEUE_IN_PUMA=true` — run jobs inside the web dyno (or split out a worker dyno)
-- **Heroku Scheduler** running `bin/rails rails_mcp:daily` daily (`script/heroku-schedule-daily <app>`). Needed unless Solid Queue runs, since `config/recurring.yml` does nothing without a worker. See **Usage analytics**.
+- **Heroku Scheduler** running `bin/rails rails_mcp:daily` daily (`script/heroku-schedule-daily <app>`). Needed unless Solid Queue runs, since `config/recurring.yml` does nothing without a worker. Without it the usage report is never sent and tool calls and sign-in history are never purged. See **Usage analytics** and **Sign-in history**.
 - `SENTRY_DSN` (recommended) — if you wire up Sentry for error monitoring
 
 ## Why `use_doorkeeper` isn't inside the engine
