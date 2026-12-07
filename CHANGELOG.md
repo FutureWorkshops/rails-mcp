@@ -2,6 +2,11 @@
 
 All notable changes to the `rails_mcp` engine. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the engine uses [Semantic Versioning](https://semver.org): see README, **Versioning**. Hosts pin a release tag (`tag: "vX.Y.Z"`), never `branch: "main"`.
 
+## [Unreleased]
+
+### Added
+- `script/security-check`, which tests deployed hosts from the outside: transport, host authorization, OAuth metadata and endpoints, the MCP endpoint, headers and cookies, exposed files, and the registration and SSO callback throttles. It exits 1 if any check fails. See README, **Checking a live host**.
+
 ## [1.5.0] - 2026-12-06
 
 Backward compatible: hosts upgrade by bumping the tag. One new migration, which the release phase (`release: bin/rails db:migrate`) applies on deploy.
@@ -188,6 +193,7 @@ Tagged after the fact at `c52c3d3`, the commit the FW MCP hosts ran in October 2
 
 First tagged version: the MCP JSON-RPC dispatcher at `POST /mcp`, the Doorkeeper OAuth provider with RFC 7591 dynamic client registration, RFC 8414 and RFC 9728 discovery documents, the `Account` / `User` / `Connection` identity model, `RailsMcp::BaseTool` and `Registry`, `RackAttackDefaults`, and the `rails_mcp:install` generator.
 
+[Unreleased]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.5.0...HEAD
 [1.5.0]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/FutureWorkshops/rails-mcp/compare/v1.2.2...v1.3.0

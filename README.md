@@ -266,6 +266,29 @@ These are environment- or identity-provider-specific, so they have to live in th
 | 13 | **Production credentials key not in git.** `config/master.key` and `config/credentials/production.key` must be `.gitignore`d. Active Record encryption keys live in the credentials file, not committed. | host `.gitignore` + `config/credentials/` |
 | 14 | **Run `bin/ci` before every commit.** Rubocop + brakeman + bundler-audit + importmap audit are the engine's contract to catch regressions; the host's CI script must run them all. | host `bin/ci` (or equivalent) |
 
+### Checking a live host
+
+`script/security-check` tests deployed hosts from the outside, in parallel. It checks:
+- the https redirect, HSTS and TLS
+- that the herokuapp.com address refuses with 403
+- the OAuth metadata, the authorize, token and revoke endpoints, and that only PKCE S256 and the code flow are offered
+- that `/mcp` refuses requests without a valid token, tokens in the query string and bodies over 1 MB
+- CORS, security headers and cookie flags
+- that debug routes and files such as `.env` and `master.key` aren't exposed
+- the registration and SSO callback throttles
+
+Give each host as `domain=heroku-app`:
+
+```sh
+"$(bundle show rails_mcp)/script/security-check" gmail-mcp.fws.io=gmail-mcp-rails xero-mcp.fws.io=xero-mcp-rails-eu
+```
+
+The checks only read, except the two throttle checks:
+- **Registration throttle:** sends up to 6 registrations, which are refused and write nothing. Registration from your IP is then throttled for 15 minutes.
+- **SSO callback throttle:** sends up to 31 callback hits. Each one records an `invalid_state` sign-in row from your IP, which the 90-day purge removes.
+
+`--skip-throttles` leaves the throttle checks out. The script exits 1 if any check fails, while warnings, such as Rails' `X-Runtime` header, don't fail the run. It needs Python 3, `curl` for the TLS check and the Heroku CLI for the herokuapp.com check.
+
 ### Deployment checklist
 
 Required environment variables for a host using this engine on Heroku:
@@ -276,6 +299,7 @@ Required environment variables for a host using this engine on Heroku:
 - `SOLID_QUEUE_IN_PUMA=true` — run jobs inside the web dyno (or split out a worker dyno)
 - **Heroku Scheduler** running `bin/rails rails_mcp:daily` daily (`script/heroku-schedule-daily <app>`). Needed unless Solid Queue runs, since `config/recurring.yml` does nothing without a worker. Without it the usage report is never sent and tool calls and sign-in history are never purged. See **Usage analytics** and **Sign-in history**.
 - `SENTRY_DSN` (recommended) — if you wire up Sentry for error monitoring
+- **After the first deploy**, run `script/security-check <domain>=<app>` (see **Checking a live host**).
 
 ## Why `use_doorkeeper` isn't inside the engine
 
