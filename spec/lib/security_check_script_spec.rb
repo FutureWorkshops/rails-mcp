@@ -15,7 +15,7 @@ RSpec.describe "script/security-check" do
       s = importlib.util.module_from_spec(importlib.util.spec_from_loader("security_check", l))
       l.exec_module(s)
     PY
-    Open3.capture3("python3", "-c", loader + code)
+    Open3.capture3({ "PYTHONDONTWRITEBYTECODE" => "1" }, "python3", "-c", loader + code)
   end
 
   it "prints usage" do
