@@ -48,6 +48,13 @@ module RailsMcp
       request_class.prepend(hooks) unless request_class.ancestors.include?(hooks)
     end
 
+    # Rack::Runtime adds an X-Runtime header to every response, which tells
+    # anyone how long each request took (useful for timing attacks on
+    # sign-in and token checks) and nothing a client needs.
+    initializer :drop_runtime_header do |app|
+      app.config.middleware.delete Rack::Runtime
+    end
+
     initializer :append_filter_parameters, before: :load_config_initializers do |app|
       app.config.filter_parameters += OAUTH_FILTER_PARAMETERS + MCP_FILTER_PARAMETERS
     end
