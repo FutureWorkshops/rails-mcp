@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Black-box security check of live rails_mcp hosts.
+
+Checks, over HTTPS against each host's public domain: the http to https
+redirect, HSTS and TLS versions; host authorization on the Heroku hostname;
+the OAuth metadata (issuer, endpoints, PKCE S256 only, code flow only); the
+MCP endpoint (401 without a valid token, no tokens in the query string, the
+1 MB body cap, no credentialed CORS); the OAuth authorize, token and revoke
+endpoints; browser security headers and cookie flags; exposed files and
+debug routes; and the Rack::Attack throttles on client registration and the
+SSO callback.
+
+  script/security-check gmail-mcp.fws.io=gmail-mcp-rails xero-mcp.fws.io=xero-mcp-rails-eu
+  script/security-check --skip-throttles basecamp-mcp.fws.io
+
+Each target is a domain, optionally followed by `=<heroku app>`; with an app
+the Heroku CLI looks up its herokuapp.com address, which must refuse with 403.
+
+Everything is read-only except the throttle checks (skip them with
+--skip-throttles):
+- up to 6 refused client registrations, which write nothing but leave this IP
+  throttled on POST /oauth/register for 15 minutes;
+- up to 31 hits on the SSO callback, each recording an `invalid_state` row in
+  mcp_login_activities (deleted by the 90-day purge), and leaving this IP
+  throttled on the callback for a minute.
+
+Exits 1 when any check fails. Warnings are reported but don't fail the run.
+Needs Python 3.9+, plus curl for the TLS check and the Heroku CLI for
+`=<app>` targets (each check is skipped when its tool is missing).
+"""
+import argparse
+import http.client
+import json
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+
+UA = "rails-mcp-security-check/1.0"
+CTX = ssl.create_default_context()
+LEAK_MARKERS = [b"Traceback", b"/app/vendor", b"ActiveRecord::", b"NoMethodError", b"backtrace", b"/gems/"]
+EXPOSED_PATHS = ["/rails/info/routes", "/rails/info/properties", "/.git/config", "/.env", "/config/master.key",
+                 "/config/database.yml", "/rails/conductor/action_mailbox/inbound_emails", "/jobs", "/sidekiq", "/admin"]
+FAIL, WARN, OK, SKIP = "FAIL", "warn", "ok", "skip"
+
+
+def request(host, method, path, body=None, headers=None, scheme="https", timeout=20):
+    h = {"User-Agent": UA}
+    h.update(headers or {})
+    if isinstance(body, (dict, list)):
+        body = json.dumps(body).encode()
+        h.setdefault("Content-Type", "application/json")
+    conn = (http.client.HTTPSConnection(host, timeout=timeout, context=CTX) if scheme == "https"
+            else http.client.HTTPConnection(host, timeout=timeout))
+    try:
+        conn.request(method, path, body=body, headers=h)
+        r = conn.getresponse()
+        data = r.read(200_000)
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, r.msg.get_all("Set-Cookie") or [], data
+    except Exception as e:  # network errors are results, not crashes
+        return None, {}, [], str(e).encode()
+    finally:
+        conn.close()
+
+
+def leaks(data):
+    return [m.decode() for m in LEAK_MARKERS if m in data]
+
+
+def json_or_empty(data):
+    try:
+        value = json.loads(data)
+        return value if isinstance(value, dict) else {}
+    except ValueError:
+        return {}
+
+
+def heroku_hostname(app):
+    if not shutil.which("heroku"):
+        return None
+    out = subprocess.run(["heroku", "apps:info", "-a", app, "--json"], capture_output=True, text=True)
+    if out.returncode != 0:
+        return None
+    return urllib.parse.urlparse(json.loads(out.stdout)["app"]["web_url"]).hostname
+
+
+def check_host(domain, app, opts):
+    results = []
+
+    def add(check, passed, detail="", level=FAIL):
+        results.append({"host": domain, "check": check, "status": OK if passed else level, "detail": detail})
+
+    def skip(check, detail):
+        results.append({"host": domain, "check": check, "status": SKIP, "detail": detail})
+
+    base = f"https://{domain}"
+
+    # Transport. /up is excluded from the redirect on purpose, so use another path.
+    s, h, _, _ = request(domain, "GET", "/.well-known/oauth-authorization-server", scheme="http")
+    add("http redirects to https", s in (301, 308) and h.get("location", "").startswith(base + "/"),
+        f"{s} {h.get('location', '')}")
+    s, h, _, _ = request(domain, "GET", "/up")
+    add("/up 200", s == 200, str(s))
+    hsts = h.get("strict-transport-security", "")
+    age = next((int(p.strip()[8:] or 0) for p in hsts.split(";") if p.strip().startswith("max-age=")), 0)
+    add("HSTS at least a year", age >= 31_536_000, hsts or "missing")
+    if shutil.which("curl"):
+        tls = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--tls-max", "1.1",
+                              "--max-time", "10", f"{base}/up"], capture_output=True, text=True)
+        add("TLS 1.1 refused", tls.stdout in ("000", ""), f"TLS 1.1 request got {tls.stdout or 'no response'}")
+    else:
+        skip("TLS 1.1 refused", "curl not installed")
+
+    # Host authorization: the app must refuse its herokuapp.com address.
+    if app:
+        heroku_host = heroku_hostname(app)
+        if heroku_host:
+            s, _, _, _ = request(heroku_host, "GET", "/.well-known/oauth-authorization-server")
+            add("Heroku hostname refused", s == 403, f"{heroku_host} -> {s}")
+        else:
+            skip("Heroku hostname refused", f"couldn't look up {app} with the Heroku CLI")
+    else:
+        skip("Heroku hostname refused", "no =<heroku app> given")
+
+    # OAuth metadata
+    s, _, _, data = request(domain, "GET", "/.well-known/oauth-authorization-server")
+    md = json_or_empty(data)
+    add("AS metadata 200", s == 200, str(s))
+    add("issuer is the domain", md.get("issuer", "").rstrip("/") == base, md.get("issuer", ""))
+    endpoints = {k: v for k, v in md.items() if k.endswith("_endpoint")}
+    off_host = [f"{k}={v}" for k, v in endpoints.items() if not str(v).startswith(base + "/")]
+    add("endpoints on the domain over https", bool(endpoints) and not off_host,
+        ", ".join(off_host) or f"{len(endpoints)} endpoints")
+    add("PKCE S256 only", md.get("code_challenge_methods_supported") == ["S256"],
+        str(md.get("code_challenge_methods_supported")))
+    add("code flow only", md.get("response_types_supported") == ["code"], str(md.get("response_types_supported")))
+    grants = md.get("grant_types_supported", [])
+    add("no implicit or password grant", not ({"implicit", "password"} & set(grants)), str(grants))
+    s, _, _, data = request(domain, "GET", "/.well-known/oauth-protected-resource")
+    resource = str(json_or_empty(data).get("resource", ""))
+    add("protected resource metadata", s == 200 and resource.startswith(base), f"{s} {resource}")
+
+    # MCP endpoint
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    bogus = {"Authorization": "Bearer not-a-real-token"}
+    s, h, _, _ = request(domain, "POST", "/mcp", body=rpc)
+    add("POST /mcp without a token 401", s == 401, str(s))
+    www = h.get("www-authenticate", "")
+    add("401 names the resource metadata", "resource_metadata" in www, www[:120] or "missing")
+    s, _, _, data = request(domain, "POST", "/mcp", body=rpc, headers=bogus)
+    add("POST /mcp with a fake token 401", s == 401, str(s))
+    add("401 body leaks nothing", not leaks(data), ",".join(leaks(data)))
+    s, _, _, _ = request(domain, "POST", "/mcp?access_token=not-a-real-token", body=rpc)
+    add("token in query string refused", s in (400, 401), str(s))
+    s, _, _, _ = request(domain, "GET", "/mcp", headers=bogus)
+    add("GET /mcp not served", s in (401, 404, 405), str(s))
+    big = b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"' + b"a" * 1_100_000 + b'"}}'
+    s, _, _, _ = request(domain, "POST", "/mcp", body=big, headers={"Content-Type": "application/json", **bogus},
+                         timeout=40)
+    add("1.1 MB body refused", s in (401, 413), str(s))
+    s, h, _, _ = request(domain, "OPTIONS", "/mcp",
+                         headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
+    acao, acac = h.get("access-control-allow-origin"), h.get("access-control-allow-credentials")
+    add("no credentialed cross-origin access", not (acao in ("https://evil.example", "*") and acac == "true"),
+        f"{s} allow-origin={acao} allow-credentials={acac}")
+
+    # OAuth endpoints
+    params = {"client_id": "bogus", "redirect_uri": "https://evil.example/cb", "response_type": "code",
+              "code_challenge": "x" * 43, "code_challenge_method": "S256", "state": "s"}
+    for label, method in (("S256", "S256"), ("plain PKCE", "plain")):
+        q = urllib.parse.urlencode({**params, "code_challenge_method": method})
+        s, h, _, _ = request(domain, "GET", f"/oauth/authorize?{q}")
+        location = h.get("location", "")
+        add(f"authorize ({label}) never redirects to an unregistered URI", "evil.example" not in location,
+            f"{s} -> {location[:100]}")
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    token_cases = [
+        ("fake code", {"grant_type": "authorization_code", "code": "bogus", "client_id": "bogus",
+                       "redirect_uri": "https://evil.example/cb", "code_verifier": "x" * 43}),
+        ("password grant", {"grant_type": "password", "username": "a", "password": "b", "client_id": "bogus"}),
+        ("fake refresh token", {"grant_type": "refresh_token", "refresh_token": "bogus", "client_id": "bogus"}),
+    ]
+    for label, fields in token_cases:
+        s, _, _, data = request(domain, "POST", "/oauth/token", body=urllib.parse.urlencode(fields).encode(),
+                                headers=form)
+        add(f"token: {label} refused", s in (400, 401) and not leaks(data), f"{s} {','.join(leaks(data))}")
+    s, _, _, data = request(domain, "POST", "/oauth/revoke", body=b"token=bogus", headers=form)
+    add("revoke: no error or leak", s is not None and s < 500 and not leaks(data), str(s))
+
+    # Browser surface
+    s, h, cookies, _ = request(domain, "GET", "/sign_in")
+    if s == 404:
+        s, h, cookies, _ = request(domain, "GET", "/")
+    csp = h.get("content-security-policy", "")
+    add("CSP set", bool(csp), csp[:120] or f"missing ({s})")
+    add("framing blocked", "frame-ancestors" in csp or h.get("x-frame-options", "").upper() in ("DENY", "SAMEORIGIN"),
+        f"x-frame-options={h.get('x-frame-options')} frame-ancestors={'frame-ancestors' in csp}")
+    add("nosniff", h.get("x-content-type-options", "").lower() == "nosniff", h.get("x-content-type-options", "missing"))
+    add("referrer policy set", bool(h.get("referrer-policy")), h.get("referrer-policy", "missing"))
+    weak = [c.split(";")[0].split("=")[0] for c in cookies
+            if not all(flag in c.lower() for flag in ("secure", "httponly", "samesite"))]
+    add("cookies Secure, HttpOnly and SameSite", not weak, ",".join(weak) or f"{len(cookies)} cookie(s)")
+    add("no X-Powered-By or X-Runtime", "x-powered-by" not in h and "x-runtime" not in h,
+        f"x-powered-by={h.get('x-powered-by')} x-runtime={h.get('x-runtime')}", level=WARN)
+
+    # Exposure
+    for path in EXPOSED_PATHS:
+        s, _, _, data = request(domain, "GET", path)
+        add(f"{path} not exposed", s in (301, 302, 401, 403, 404) and b"[core]" not in data
+            and b"secret_key_base" not in data, str(s))
+    s, _, _, data = request(domain, "GET", f"/does-not-exist-{int(time.time())}")
+    add("404 page shows no trace", s == 404 and not leaks(data), str(s))
+
+    # Throttles (these write; see the header)
+    if opts.skip_throttles:
+        skip("registration throttle", "--skip-throttles")
+        skip("SSO callback throttle", "--skip-throttles")
+        return results
+    codes = []
+    for _ in range(6):
+        s, _, _, _ = request(domain, "POST", "/oauth/register",
+                             body={"client_name": "rails-mcp-security-check", "token_endpoint_auth_method": "none",
+                                   "redirect_uris": ["https://evil.example/cb"]})
+        codes.append(s)
+        if s == 429:
+            break
+    add("registration refuses an unlisted redirect host", codes[0] in (400, 429), f"first {codes[0]}")
+    add("registration throttle (5 per 15 min)", 429 in codes, " ".join(map(str, codes)))
+    codes = []
+    for _ in range(31):
+        s, _, _, _ = request(domain, "GET", f"{opts.callback_path}?state=rails-mcp-security-check&code=x")
+        codes.append(s)
+        if s == 429:
+            break
+    add("SSO callback throttle (30 a minute)", 429 in codes,
+        f"429 after {codes.index(429)} hits" if 429 in codes else f"no 429 in {len(codes)} hits: {sorted(set(codes))}")
+    return results
+
+
+def parse_target(text):
+    domain, _, app = text.partition("=")
+    return domain.strip().lower(), (app.strip() or None)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Black-box security check of live rails_mcp hosts.",
+        epilog="Targets are DOMAIN or DOMAIN=HEROKU_APP. Read-only except the throttle checks; see the script header.")
+    parser.add_argument("targets", nargs="+", metavar="DOMAIN[=HEROKU_APP]")
+    parser.add_argument("--skip-throttles", action="store_true",
+                        help="don't test the registration and SSO callback throttles (the only checks that write)")
+    parser.add_argument("--callback-path", default="/groundwork/callback", help="SSO callback path")
+    parser.add_argument("--json", metavar="PATH", help="also write every result to PATH as JSON")
+    opts = parser.parse_args(argv)
+
+    targets = [parse_target(t) for t in opts.targets]
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        futures = [pool.submit(check_host, domain, app, opts) for domain, app in targets]
+        results = [r for f in futures for r in f.result()]
+    if opts.json:
+        with open(opts.json, "w") as fh:
+            json.dump(results, fh, indent=1)
+
+    domains = [d for d, _ in targets]
+    labels = [d.split(".")[0][:12] for d in domains]
+    checks = list(dict.fromkeys(r["check"] for r in results))
+    by_key = {(r["host"], r["check"]): r for r in results}
+    print(f"{'check':52} " + " ".join(f"{label:>12}" for label in labels))
+    for check in checks:
+        cells = [by_key.get((d, check), {}).get("status", "") for d in domains]
+        print(f"{check[:52]:52} " + " ".join(f"{cell:>12}" for cell in cells))
+    for status, heading in ((FAIL, "Failures"), (WARN, "Warnings")):
+        rows = [r for r in results if r["status"] == status]
+        if rows:
+            print(f"\n{heading}:")
+            for r in rows:
+                print(f"  {r['host']}: {r['check']}: {r['detail']}")
+    failed = sum(r["status"] == FAIL for r in results)
+    print(f"\n{len(domains)} host(s), {len(results)} checks, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
