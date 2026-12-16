@@ -18,7 +18,7 @@ To add the engine to an app you've already created, use the install generator di
 ```sh
 # In a fresh Rails app, after adding the engine to the Gemfile pinned to a
 # release tag (see Versioning):
-#   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.6.0"
+#   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.0"
 bundle install
 bin/rails generate rails_mcp:install <Provider>
 ```
@@ -49,7 +49,7 @@ Hosts pin the engine **by tag**, never by branch:
 
 ```ruby
 # Gemfile
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.6.0"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.0"
 ```
 
 `branch: "main"` (or no ref at all) means whatever was last merged reaches production on the host's next `bundle update`, unreviewed by the host and with no record of which engine a deploy ran. A tag makes each engine upgrade a deliberate, reviewable Gemfile change in the host. To upgrade, read the CHANGELOG entries between your tag and the new one, follow any "Upgrading" steps, bump the tag and run `bundle update rails_mcp`.
@@ -60,7 +60,7 @@ Releasing: merge the release PR (it bumps `lib/rails_mcp/version.rb` and `RAILS_
 
 ```ruby
 # Gemfile (pin to a release tag, see Versioning)
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.6.0"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.0"
 
 # config/routes.rb
 mount RailsMcp::Engine => "/"
@@ -138,9 +138,13 @@ Hosts that return a bare `:active` / `:inactive` / `:unknown` from their own `id
 
 **Session lifetime.** The browser session the engine signs people in with lasts at most `config.session_lifetime` (default 12 hours; nil disables), measured from SSO sign-in. After that, or for a cookie from before 1.0 with no sign-in stamp, the session is reset and the person signs in through the IdP again. This is what stops a leaver's old cookie minting fresh tokens at `/oauth/authorize`. In the host's Doorkeeper initializer, `resource_owner_authenticator { RailsMcp::Authentication.resource_owner(self) }` resolves the user the same way (the base controller enforces the lifetime even for hosts that haven't switched).
 
-**Refresh tokens.** Unused for `config.refresh_token_idle_days` (default 30; nil disables) they are refused. Replaying one that has already been rotated away revokes every token that user holds for that client.
+**Refresh tokens.** Unused for `config.refresh_token_idle_days` (default 30; nil disables) they are refused.
 
-Reuse detection has a window. Doorkeeper runs in revoke-on-use mode (the `previous_refresh_token` column), so after a refresh the old refresh token stays valid until the new access token is first used. If an attacker steals a refresh token and uses it before the victim's next call, the attacker gets a second token chain and the reuse is never detected. A later release will close this by revoking the old token at refresh time.
+Each refresh token works once. A refresh revokes the refresh token it was given and issues a new one in the same step, under a row lock on the old token, so two refreshes with the same token can never both succeed. Presenting a refresh token that has already been used is treated as theft: the refresh is refused with `invalid_grant` and every token that user holds for that client is revoked, including the chain the first use started, so whoever holds a stolen copy and whoever holds the real one both have to reconnect. The same happens to the loser when two refreshes with one token arrive at the same moment, since the engine can't tell which caller is the thief. The user's tokens for other clients are left alone.
+
+This is Doorkeeper's behaviour when `oauth_access_tokens` has no `previous_refresh_token` column. Up to 1.6.0 the engine created that column, which put Doorkeeper in revoke-on-use mode: the old refresh token stayed valid until the new access token was first used, so a refresh token stolen and used before the victim's next call started a second chain that was never detected. 2.0.0 drops the column (engine migration `RemovePreviousRefreshTokenFromOauthAccessTokens`, which first revokes the refresh tokens still waiting for that first use). Don't add it back with `rails generate doorkeeper:previous_refresh_token`.
+
+What clients see: a client that loses the response to a refresh (a timeout or dropped connection after the server has answered) and retries with the same refresh token is refused and signed out, and the user reconnects. MCP clients answer `invalid_grant` by asking the user to reconnect. Generated hosts issue access tokens for 8 hours, so refreshes, and lost refresh responses, are infrequent.
 
 Manual offboarding: `bin/rails rails_mcp:revoke_user[email]` revokes the user's tokens and deletes their provider connections.
 
@@ -216,6 +220,7 @@ The engine handles the protocol-level security; the host owns the runtime enviro
 | Dynamic client registration validation | Redirect URIs must be Claude's callbacks, http loopback or an allowed https host; userinfo and fragments refused; at most 5 URIs of 2,048 chars; non-object bodies get 400. Caps `client_name` at 100 chars. | `app/controllers/rails_mcp/oauth/clients_controller.rb`, `lib/rails_mcp/redirect_uris.rb` |
 | Authorize-time checks | Re-checks a public client's redirect URI, and the user's standing at the IdP, before Doorkeeper's consent screen. | `app/controllers/rails_mcp/oauth_base_controller.rb` |
 | Standing on refresh | Role and account re-mirrored, leavers revoked, fail closed when the IdP can't answer. | `lib/rails_mcp/refresh_token_policy.rb`, `lib/rails_mcp/identity_check.rb` |
+| One-time refresh tokens | A refresh revokes the old refresh token under a row lock; a second use, or the loser of two at once, is refused and revokes the user's tokens for that client. See **Refresh tokens**. | `lib/rails_mcp/refresh_token_policy.rb`, `db/migrate/20261216100000_remove_previous_refresh_token_from_oauth_access_tokens.rb` |
 | Session lifetime | Engine browser sessions expire after `session_lifetime` (12 hours). | `app/controllers/concerns/rails_mcp/authentication.rb` |
 | MCP body and token handling | Body not parsed before auth, 1 MB cap, no tokens in the query string. | `app/controllers/rails_mcp/mcp_controller.rb` |
 | OAuth scope enforcement per tool | Read-only tools (`readOnlyHint: true`) require `:read`; everything else requires `:write`. Before-action accepts either; per-tool check refines. | `app/controllers/rails_mcp/mcp_controller.rb` |

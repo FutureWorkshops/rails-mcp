@@ -2,6 +2,27 @@
 
 All notable changes to the `rails_mcp` engine. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the engine uses [Semantic Versioning](https://semver.org): see README, **Versioning**. Hosts pin a release tag (`tag: "vX.Y.Z"`), never `branch: "main"`.
 
+## [2.0.0] - 2026-12-16
+
+Major: one engine migration, which the release phase (`release: bin/rails db:migrate`) applies on deploy, and a refresh token used a second time is now refused where 1.6.0 could accept it. Read **Upgrading** before bumping the tag.
+
+### Security
+- A refresh token now works once (SS-9 from the 2026-12-16 security sweep). Up to 1.6.0 the engine created an `oauth_access_tokens.previous_refresh_token` column, which puts Doorkeeper in revoke-on-use mode: after a refresh the old refresh token stayed valid until the new access token was first used. Someone who stole a refresh token and used it before the victim's next call got a second token chain of their own, and the reuse was never detected. Without the column Doorkeeper revokes the old refresh token as part of the refresh, under a row lock, so two refreshes with the same token can't both succeed.
+- Reuse detection now works without that window. Presenting a refresh token that has already been used is refused with `invalid_grant` and revokes every token the user holds for that client, including the chain the first use started. The loser of two refreshes that arrive at the same moment with one token is treated the same way (Doorkeeper's `InvalidGrantReuse`), since the engine can't tell which caller holds a stolen copy and leaving the winner's chain alive would let a thief who wins the race keep it. The user's tokens for other clients are left alone.
+
+### Changed
+- New engine migration `RemovePreviousRefreshTokenFromOauthAccessTokens` (`20261216100000`) drops `oauth_access_tokens.previous_refresh_token`. First it revokes the refresh tokens still waiting for their replacement's first use (matching values stored before tokens were hashed too), so no connection is left with two live refresh tokens. It locks the table while it does this, which takes milliseconds, so a dyno still running the previous engine can't add a waiting row in between; if it can't get the lock within 10 seconds it fails and changes nothing. `down` adds the column back, empty.
+- README, **Standing at the identity provider**: the note about the reuse detection window is replaced by a description of one-time refresh tokens and what clients see. New row in **Already in the engine**.
+
+### Upgrading
+
+1. Bump the tag to `v2.0.0` and run `bundle update rails_mcp`. Don't copy the migration into the host: engine migrations run from the gem (README, **Migrations**). Run `bin/rails db:migrate` locally and commit the `db/schema.rb` change (`previous_refresh_token` disappears from `oauth_access_tokens`). Don't run `rails generate doorkeeper:previous_refresh_token`, which would put Doorkeeper back into revoke-on-use mode.
+2. Deploy. The release phase runs the migration. Expect a short burst of errors in error monitoring (`ActiveModel::MissingAttributeError` or `PG::UndefinedColumn` on `previous_refresh_token`): from the moment the migration commits until the dynos restart onto 2.0.0, dynos still running the previous engine answer authenticated MCP requests and token requests with 500. Nothing is lost: a refresh that fails this way changes nothing and the client can retry with the same refresh token. The burst lasts as long as the restart, longer with Heroku preboot, so deploy at a quiet time.
+3. What clients notice:
+   - A connection that had refreshed but not made a call since loses its old refresh token to the migration. The client holds the new one, so nothing changes for it. Only a client that never received the new token (the refresh response was lost) has to reconnect.
+   - From now on a refresh token can be used once. A client that retries a refresh with the same token after a network error or timeout, or sends two refreshes with one token at once, is refused with `invalid_grant`, all of that user's tokens for that client are revoked, and the user has to reconnect. Before 2.0.0 that retry succeeded. MCP clients answer `invalid_grant` by asking the user to reconnect, and generated hosts issue access tokens for 8 hours, so this should be rare.
+   - Nothing else changes: normal refreshes, idle expiry and the standing check at the identity provider work as before.
+
 ## [1.6.0] - 2026-12-16
 
 Backward compatible: hosts upgrade by bumping the tag. No migrations.
