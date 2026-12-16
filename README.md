@@ -290,6 +290,10 @@ The checks only read, except the two throttle checks:
 
 `--skip-throttles` leaves the throttle checks out. The script exits 1 if any check fails, while warnings, such as Rails' `X-Runtime` header, don't fail the run. It needs Python 3, `curl` for the TLS check and the Heroku CLI for the herokuapp.com check.
 
+### Sweeping the engine and every host
+
+For a full review, run the `security-sweep` Claude Code skill from this repo (`.claude/skills/security-sweep/`): `/security-sweep <github-owner>`. It finds every repo in that GitHub account whose Gemfile uses `rails_mcp`. It audits the engine and each host: dependencies and advisories, brakeman, the host-only table above, the engine pin, drift from the generator, CI and GitHub security settings, and the deployment. It also runs `script/security-check` against the live hosts. Then it writes a report with findings, recommendations and a plan to `tmp/security-sweep/<date>/REPORT.md` and stops. Only the steps you approve are carried out: dependency upgrades and fixes on branches with pull requests, engine first. It never merges, tags, releases or deploys without asking.
+
 ### Deployment checklist
 
 Required environment variables for a host using this engine on Heroku:
