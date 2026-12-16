@@ -12,7 +12,7 @@ description: >
   first. Invoke via /security-sweep <github-owner>, or on "security sweep",
   "check all the MCP servers for security issues", "audit the engine and its
   hosts", "upgrade dependencies across the MCP servers".
-argument-hint: "<github-owner> [domain=app ...]"
+argument-hint: "<github-owner> [--scheduled] [domain=app ...]"
 compatibility: "Requires: git, gh (authenticated, with read access to the owner's repos), Ruby and Bundler, Python 3.9+ and curl for script/security-check, a local Postgres for running specs. Optional: the Heroku CLI (or the host platform's CLI) for deployment checks, gitleaks or trufflehog for secret scanning."
 ---
 
@@ -38,6 +38,27 @@ bodies. Show only names, prefixes and whether something is set.
 - Any further arguments of the form `domain=app` are live deployments to
   check (the same format as `script/security-check`). If none are given,
   Phase 0 works them out and confirms them with the user.
+- `--scheduled`: an unattended run (see below).
+
+## Scheduled runs
+
+With `--scheduled` nobody is watching, so the sweep must never wait for an
+answer:
+- Ask no questions. Where a phase says to confirm or ask, decide as follows
+  and note the decision in the report's Scope section.
+- Deployments: use the `domain=app` arguments; without them, reuse the
+  deployment list from the newest earlier report. A host with neither is
+  audited without live checks.
+- Always pass `--skip-throttles`.
+- Never clone into the user's directories: a host with no local checkout is
+  cloned into the scratchpad instead, and removed at the end.
+- Run Phases 0 to 3, write the report, then also write `SUMMARY.txt` next to
+  it: three lines at most (counts by severity, what's new or reopened since
+  the last sweep, the report's full path). Stop there. Never start Phase 4.
+- Make no change outside the scratchpad and the report folder: no pushes,
+  PRs, issues, comments, platform config or GitHub settings.
+- If a step fails (a tool missing, an expired login), record it under Scope
+  as skipped with the reason and carry on.
 
 ## Phase 0: Scope
 
