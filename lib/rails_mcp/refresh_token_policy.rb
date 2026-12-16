@@ -38,6 +38,17 @@ module RailsMcp
   # - Reuse detection: presenting a refresh token that has already been
   #   rotated away revokes every token that user holds for that client, the
   #   standard response to a possibly stolen refresh token.
+  #
+  # A refresh token works once. oauth_access_tokens has no
+  # previous_refresh_token column (dropped in 2.0.0), so Doorkeeper revokes the
+  # old refresh token as part of the refresh, inside a row lock
+  # (RefreshTokenRequest#before_successful_response), rather than when the new
+  # access token is first used. A second use is caught in one of two places:
+  # validate_token when the token was already revoked as the request started,
+  # or Doorkeeper's InvalidGrantReuse when another request with the same token
+  # took the lock first. Both revoke the family: the server can't tell which
+  # caller holds a stolen copy, and leaving the winner's chain alive would let
+  # an attacker who wins the race keep it.
   module RefreshTokenPolicy
     module_function
 
@@ -91,6 +102,11 @@ module RailsMcp
       def before_successful_response
         RailsMcp::RefreshTokenPolicy.enforce!(refresh_token)
         super
+      rescue Doorkeeper::Errors::InvalidGrantReuse
+        # Another request refreshed with this token between our validation
+        # and Doorkeeper taking the row lock.
+        RailsMcp::RefreshTokenPolicy.revoke_family!(refresh_token)
+        raise
       end
     end
   end
