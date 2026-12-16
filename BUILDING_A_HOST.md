@@ -8,7 +8,7 @@ The engine ships a Rails generator (`rails_mcp:install`) that scaffolds the enti
 4. Write your MCP tools.
 5. Heroku deploy.
 
-That's it. The generator handles routes, controllers, models, the API client skeleton, the tool base class, all the security initializers (rate limiting, CSP, HSTS, DNS rebinding, exception reporting), the views, the Procfile, and patches `application.rb` + `production.rb`.
+That's it. The generator handles routes, controllers, models, the API client skeleton, the tool base class, all the security initializers (rate limiting, CSP, HSTS, DNS rebinding, and Sentry error reporting that stays off until `SENTRY_DSN` is set), the views, the Procfile, and patches `application.rb` + `production.rb`.
 
 > **Copy-paste prompt for Claude Code**
 >
@@ -46,7 +46,7 @@ The generated app includes a `CLAUDE.md`, so every Claude Code session in it sta
 ```sh
 # In your fresh Rails app's Gemfile, pinned to the latest release tag
 # (https://github.com/FutureWorkshops/rails-mcp/releases):
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.5.1"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.6.0"
 
 bundle install
 bin/rails generate rails_mcp:install Gmail
@@ -61,17 +61,17 @@ The argument is your provider's name. `Gmail`, `gmail`, `github_api`, `XeroPayro
 | Routes | `config/routes.rb` (mount engine + `use_doorkeeper` outside the engine namespace + identity-provider routes) |
 | Controllers | `application_controller.rb` (includes engine concerns), `sessions_controller.rb`, `connections_controller.rb`, `tools_controller.rb`, `<provider>_oauth_controller.rb`, `groundwork_oauth_controller.rb` (sign-in) |
 | Models | `app/models/<provider>_connection.rb` (STI subclass of `RailsMcp::Connection`) |
-| Services | `app/services/<provider>_client_service.rb` (Faraday with timeouts + token refresh under `with_lock` + permanent-error handling + `ReconnectRequired` exception) |
+| Services | `app/services/<provider>_client_service.rb` (Faraday with timeouts + token refresh under `with_lock` + permanent-error handling + `ReconnectRequired` exception), `app/services/http_form_post.rb` (form POST with 5s open and 10s read timeouts, for the token exchange and refresh) |
 | MCP | `app/mcp/<provider>_tool.rb` (host tool base), `app/mcp/<provider>_api_error.rb`, `app/mcp/registry.rb` (empty `ALL_TOOLS`), `app/mcp/tools/.keep` |
-| Initializers | `rails_mcp.rb`, `doorkeeper.rb`, `rack_attack.rb`, `content_security_policy.rb`, `app_config.rb`, `zeitwerk.rb` (maps `app/mcp/*` → `Mcp::` namespace) |
+| Initializers | `rails_mcp.rb`, `doorkeeper.rb`, `rack_attack.rb`, `content_security_policy.rb`, `app_config.rb`, `zeitwerk.rb` (maps `app/mcp/*` → `Mcp::` namespace), `sentry.rb` (does nothing without `SENTRY_DSN`; scrubs request data, cookies, query strings and the `Authorization` and `Cookie` headers) |
 | Views | `layouts/application.html.erb`, `shared/_cowork_tokens.html.erb` (Groundwork design tokens), `_lockup.html.erb`, `_flash.html.erb`, `sessions/new`, `connections/index`, `tools/index`, `doorkeeper/authorizations/new` |
-| Patches | `config/application.rb` (Rack::Attack middleware), `config/environments/production.rb` (`force_ssl` without `assume_ssl`, HSTS, `config.hosts`, mailer host) |
+| Patches | `config/application.rb` (Rack::Attack middleware), `config/environments/production.rb` (`force_ssl`, with any uncommented `config.assume_ssl = true` commented out; HSTS, `config.hosts`, mailer host) |
 | Database | production on the single Heroku `DATABASE_URL`: `database.yml`, `cache.yml`, `cable.yml` and `production.rb` lose the separate cache/queue/cable databases, and the Solid Cache, Queue and Cable tables become migrations in `db/migrate/` |
 | Specs | `.rspec`, `spec/spec_helper.rb`, `spec/rails_helper.rb` (WebMock, `spec/support`, time helpers), an RSpec step in `config/ci.rb`, a Postgres `test` job in `.github/workflows/ci.yml`, and test-only encryption keys in `config/environments/test.rb` so CI needs no master key |
 | Credentials | Active Record encryption keys, added to the host's credentials when the master key is present |
 | Procfile | `release: bin/rails db:migrate`, `web: bin/rails server -p ${PORT}` |
 | Claude Code | `CLAUDE.md`: layout, commands, tool conventions and the security rules for this host |
-| Gemfile | adds `doorkeeper`, `faraday`, `faraday-retry`, `rspec-rails`, `webmock` |
+| Gemfile | adds `doorkeeper`, `faraday`, `faraday-retry`, `sentry-rails`, `rspec-rails`, `webmock` |
 
 Everything in there comes from a battle-tested basecamp-mcp-rails template. You do not need to edit any of these files except where a `# TODO` marker is present.
 
@@ -206,26 +206,13 @@ Visit `http://localhost:3000`, sign in via Groundwork, connect the provider acco
 
 ### 7. Error monitoring
 
-The engine ships no error reporter — wire one up here. [Sentry](https://docs.sentry.io/platforms/ruby/guides/rails/) is the recommended choice:
+The generator adds `gem "sentry-rails"` and writes `config/initializers/sentry.rb`. It does nothing until `SENTRY_DSN` is set, so development and test stay quiet. When it is set:
 
-```ruby
-# Gemfile
-gem "sentry-rails"
-```
+- `send_default_pii` is off;
+- `before_send` drops the request body, cookies and query string, and the `Authorization` and `Cookie` headers, from every event, since MCP requests carry bearer tokens and tool arguments and OAuth callbacks carry codes;
+- outbound HTTP breadcrumbs are off, so provider responses don't end up in error reports.
 
-```ruby
-# config/initializers/sentry.rb
-Sentry.init do |config|
-  config.dsn = ENV["SENTRY_DSN"]
-  config.send_default_pii = false   # don't ship request bodies / headers by default
-  config.before_send = lambda do |event, _hint|
-    # Scrub anything that looks like a bearer token before it leaves the box.
-    event
-  end
-end
-```
-
-MCP requests carry bearer tokens in headers and tool arguments can contain secrets — keep `send_default_pii` off and scrub in `before_send` so credentials never reach Sentry. Set `SENTRY_DSN` in each environment that should report (see Heroku deploy below).
+sentry-rails subscribes to `Rails.error`, so the tool failures the engine reports reach Sentry with no other wiring. Create a Sentry project for the host and set `SENTRY_DSN` on Heroku (see Heroku deploy below). Without it, tool failures reach no one. Keep the scrubbing if you change the initializer.
 
 ---
 
@@ -237,7 +224,7 @@ heroku addons:create heroku-postgresql:essential-0
 heroku config:set RAILS_MASTER_KEY=$(cat config/master.key)
 heroku config:set APP_HOST=<provider>-mcp-rails.herokuapp.com
 heroku config:set SOLID_QUEUE_IN_PUMA=true
-heroku config:set SENTRY_DSN=https://...@...ingest.sentry.io/...   # recommended (if you wire up Sentry)
+heroku config:set SENTRY_DSN=https://...@...ingest.sentry.io/...   # the Sentry initializer does nothing without it
 
 git push heroku main
 ```
@@ -294,7 +281,7 @@ After every code change, `bin/ci` must pass — rspec + rubocop + brakeman + bun
 
 ## Reference: host security responsibilities
 
-The engine ships defenses for: OAuth scopes per tool, dynamic-client-registration URI validation, RFC 9728 `WWW-Authenticate`, OAuth log redaction. The generator wires in: Faraday timeouts, `reset_session` at sign-in, `APP_HOST`-backed mailer host, CSP, DNS rebinding (`config.hosts`), HSTS preload, `force_ssl` (deliberately without `assume_ssl`, which would make it a no-op behind Heroku's router), Doorkeeper's header-only tokens, the engine's session lifetime, the leaver hook (`on_user_deactivated`), and Rack::Attack throttles.
+The engine ships defenses for: OAuth scopes per tool, dynamic-client-registration URI validation, RFC 9728 `WWW-Authenticate`, OAuth log redaction. The generator wires in: Faraday timeouts, short timeouts on the provider OAuth calls, a scrubbing Sentry initializer, `reset_session` at sign-in, `APP_HOST`-backed mailer host, CSP, DNS rebinding (`config.hosts`), HSTS preload, `force_ssl` (deliberately without `assume_ssl`, which would make it a no-op behind Heroku's router), Doorkeeper's header-only tokens, the engine's session lifetime, the leaver hook (`on_user_deactivated`), and Rack::Attack throttles.
 
 What you still own: identity-provider OAuth state validation (already in the generated controller — just don't delete it), token refresh locking (`with_lock` — already in the client service), credentials-key hygiene (`config/master.key` + `config/credentials/*.key` must be `.gitignore`d — Rails generators do this by default), running `bin/ci` before each commit.
 
@@ -321,7 +308,7 @@ Pick a name from a prefix; the engine sets the annotation hint that the MCP clie
 ## Appendix B — Common pitfalls
 
 - **Tracking the engine by branch** (`branch: "main"`, or a bare `git:` with no ref) → an unreviewed engine change reaches production on the next `bundle update`. Pin `tag: "vX.Y.Z"` and upgrade by reading the CHANGELOG and bumping the tag.
-- **`config.assume_ssl = true` behind Heroku** → Rails believes every request is https, so `force_ssl` never redirects and the app answers plain http. The generator no longer writes it; remove it from older hosts.
+- **`config.assume_ssl = true` behind Heroku** → Rails believes every request is https, so `force_ssl` never redirects and the app answers plain http. Rails 8.1 writes it uncommented when Kamal is skipped; the generator comments it out. Remove it from older hosts.
 - **Allowing another connector** → self-registered OAuth clients may only redirect to the known connectors' exact callbacks (Claude's and Grok's), loopback, and https hosts in `OAUTH_DCR_ALLOWED_REDIRECT_HOSTS`. Claude and Grok need no configuration. For any other connector, add its callback host there rather than loosening anything in code.
 
 - **`use_doorkeeper` inside the engine mount** → every `POST /oauth/token` 500s with `uninitialized constant RailsMcp::Doorkeeper`. The generator places it at the host's top-level routes block; don't move it into the engine mount.

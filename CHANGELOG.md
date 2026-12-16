@@ -2,6 +2,38 @@
 
 All notable changes to the `rails_mcp` engine. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the engine uses [Semantic Versioning](https://semver.org): see README, **Versioning**. Hosts pin a release tag (`tag: "vX.Y.Z"`), never `branch: "main"`.
 
+## [1.6.0] - 2026-12-16
+
+Backward compatible: hosts upgrade by bumping the tag. No migrations.
+
+Fixes from the 2026-12-16 security sweep of the engine and its hosts.
+
+### Security
+- The rate limits can no longer be sidestepped by how a request is spelt. Every throttle in `RailsMcp::RackAttackDefaults` now matches the path with repeated and trailing slashes removed, so `/mcp/`, `//mcp`, `/oauth/register/` and `/groundwork/callback/` count against the same limits as the canonical paths. Rack::Attack already normalises the path inside a Rails app, so the FW hosts were covered in practice; the engine no longer depends on it. A `sso_callback_path:` given with a trailing slash now matches too.
+- The per-token limit on `POST /mcp` reads the bearer token whatever the case of the scheme (`bearer`, `BEARER`), as Doorkeeper does. Before, a token sent as `bearer <token>` was authenticated but not counted against its 120 a minute, only against the per-IP limit. The key is still a SHA-256 digest of the token.
+- The client's IP address can no longer be chosen with the `Forwarded` header. Rack reads `Forwarded` before `X-Forwarded-For`, and Heroku's router isn't known to strip a `Forwarded` header the client sends, so a client could pick the address the per-IP throttles and the sign-in history saw, and the scheme and host Rack reported. The engine now sets `Rack::Request.forwarded_priority = [:x_forwarded]` at boot. A host behind a proxy that writes `Forwarded` itself can set `config.trust_forwarded_header = true` to keep Rack's default.
+- A 404 from Groundwork's user status endpoint no longer deletes a user's connections unless it is Groundwork's own answer. Any 404 counted as "this user has left", so a wrong `groundwork.base_url`, a renamed route or Heroku's "no such app" page during a domain move would have revoked every user's tokens and deleted their provider connections on their next refresh, consent or sign-in, which can't be undone. A 404 now counts as inactive only when its body is a JSON object with `"active": false`; any other 404 is unknown (reason "HTTP 404 without Groundwork answer"), which fails closed and deletes nothing.
+
+### Fixed
+- `POST /mcp` with a notification whose `method` isn't a string (`{"jsonrpc":"2.0","method":123}`) answered 500 and failed the whole batch. Such a notification is now ignored, and a request with a non-string or missing `method` gets JSON-RPC Invalid Request (-32600).
+- Generator: the provider OAuth controller and client service made their token exchange, token refresh and userinfo calls with Net::HTTP's 60 second defaults, and the refresh holds the connection's row lock. Every call now has a 5 second open and 10 second read timeout, through a generated `app/services/http_form_post.rb` like the one the FW hosts already use.
+- Generator: the provider OAuth controller put the exception message and the provider's `error` parameter in the flash. Both now show a fixed message, and the log line carries the exception class only.
+- Generator: with `--skip-kamal`, Rails 8.1 writes `config.assume_ssl = true` uncommented, which turns `force_ssl` into a no-op behind Heroku's router. The generator now comments it out.
+- `script/security-check` could pass a host missing some of the controls the README promises. "Token in query string refused" now needs exactly 400 and "1.1 MB body refused" exactly 413 (both accepted 401 before), and the HSTS check also needs `includeSubDomains` and `preload`. The throttle checks alternate each path with and without a trailing slash, with no extra requests.
+
+### Added
+- Generator: `gem "sentry-rails"` and `config/initializers/sentry.rb`, which does nothing without `SENTRY_DSN` and, with it, sends no default PII and drops request bodies, cookies, query strings and the `Authorization` and `Cookie` headers from every event. BUILDING_A_HOST.md said the generator wired up exception reporting, but nothing was generated. Existing hosts can copy the initializer from `lib/generators/rails_mcp/install/templates/config/initializers/sentry.rb`.
+- `config.trust_forwarded_header` (default `false`), see Security.
+- `script/security-check` checks that `POST /mcp/` and a lower-case `bearer` scheme with a fake token are refused with 401. Its header and the README say why PKCE is checked from the metadata only.
+- README, **Standing at the identity provider**: refresh-token reuse detection has a window. In Doorkeeper's revoke-on-use mode the old refresh token stays valid until the new access token is first used, so a stolen refresh token used before the victim's next call is never detected. A later release will close it.
+
+### Upgrading
+
+Nothing is required. Two things to know:
+
+- **Groundwork users deleted before Groundwork answers its 404 with JSON.** Until Groundwork's `/oauth/user_status` answers a 404 with `{"sub": "...", "active": false}`, a user deleted from Groundwork is blocked rather than cleaned up: their refresh gets 503 `temporarily_unavailable` (fail closed) and the consent screen asks them to try again, but their tokens and provider connections stay until Groundwork ships the change or someone runs `bin/rails rails_mcp:revoke_user[email]`. Users who are still in Groundwork but inactive (a member of nothing) answer 200 with `"active": false` and are cleaned up as before.
+- **Error monitoring.** New hosts get the Sentry initializer from the generator. Existing hosts that have no reporter, or one without this scrubbing, should copy it and set `SENTRY_DSN`.
+
 ## [1.5.1] - 2026-12-07
 
 Backward compatible: hosts upgrade by bumping the tag. No migrations.

@@ -55,6 +55,22 @@ module RailsMcp
       app.config.middleware.delete Rack::Runtime
     end
 
+    # Rack takes the client's IP address, scheme and host from the RFC 7239
+    # Forwarded header before X-Forwarded-*. Heroku's router writes
+    # X-Forwarded-For but isn't known to strip a client's Forwarded header,
+    # so without this a client could pick the address Rack::Attack throttles
+    # on and the sign-in history records. Runs after the host's initializers,
+    # so `config.trust_forwarded_header = true` can turn it off.
+    config.after_initialize do
+      RailsMcp::Engine.restrict_forwarded_headers!
+    end
+
+    def self.restrict_forwarded_headers!
+      return if RailsMcp.config.trust_forwarded_header
+
+      Rack::Request.forwarded_priority = [ :x_forwarded ]
+    end
+
     initializer :append_filter_parameters, before: :load_config_initializers do |app|
       app.config.filter_parameters += OAUTH_FILTER_PARAMETERS + MCP_FILTER_PARAMETERS
     end

@@ -101,7 +101,16 @@ module RailsMcp
       params = msg["params"] || {}
       return json_error(id, -32602, "Invalid params: expected an object") unless params.is_a?(Hash)
 
-      return nil if id.nil? && method&.start_with?("notifications/")
+      # JSON-RPC requires a string method. A notification gets no answer, so
+      # one with a non-string method is dropped. A request, or a message
+      # with no method at all, gets Invalid Request.
+      unless method.is_a?(String)
+        return nil if id.nil? && !method.nil?
+
+        return json_error(id, -32600, "Invalid Request: method must be a string")
+      end
+
+      return nil if id.nil? && method.start_with?("notifications/")
 
       case method
       when "initialize"                then handle_initialize(id)

@@ -2,13 +2,20 @@
 """Black-box security check of live rails_mcp hosts.
 
 Checks, over HTTPS against each host's public domain: the http to https
-redirect, HSTS and TLS versions; host authorization on the Heroku hostname;
-the OAuth metadata (issuer, endpoints, PKCE S256 only, code flow only); the
-MCP endpoint (401 without a valid token, no tokens in the query string, the
-1 MB body cap, no credentialed CORS); the OAuth authorize, token and revoke
-endpoints; browser security headers and cookie flags; exposed files and
-debug routes; and the Rack::Attack throttles on client registration and the
-SSO callback.
+redirect, HSTS (a year or more, includeSubDomains and preload) and TLS
+versions; host authorization on the Heroku hostname; the OAuth metadata
+(issuer, endpoints, PKCE S256 only, code flow only); the MCP endpoint (401
+without a valid token, also at /mcp/ and with a lower-case `bearer` scheme;
+400 for a token in the query string; 413 for a body over 1 MB; no
+credentialed CORS); the OAuth authorize, token and revoke endpoints; browser
+security headers and cookie flags; exposed files and debug routes; and the
+Rack::Attack throttles on client registration and the SSO callback.
+
+PKCE is checked from the metadata only. The authorize endpoint asks for
+sign-in before it looks at the code challenge, so even a registered client
+can't show from outside, without a session, that plain PKCE is refused; and
+registering one would leave a client on the host. The plain-PKCE probe only
+checks that an unregistered redirect URI is never followed.
 
   script/security-check gmail-mcp.fws.io=gmail-mcp-rails xero-mcp.fws.io=xero-mcp-rails-eu
   script/security-check --skip-throttles basecamp-mcp.fws.io
@@ -23,6 +30,9 @@ Everything is read-only except the throttle checks (skip them with
 - up to 31 hits on the SSO callback, each recording an `invalid_state` row in
   mcp_login_activities (deleted by the 90-day purge), and leaving this IP
   throttled on the callback for a minute.
+Both alternate between the path and the path with a trailing slash, so a
+throttle that only matches one spelling never reaches its limit and fails,
+without sending any more requests.
 
 Exits 1 when any check fails. Warnings are reported but don't fail the run.
 Needs Python 3.9+, plus curl for the TLS check and the Heroku CLI for
@@ -105,8 +115,10 @@ def check_host(domain, app, opts):
     s, h, _, _ = request(domain, "GET", "/up")
     add("/up 200", s == 200, str(s))
     hsts = h.get("strict-transport-security", "")
-    age = next((int(p.strip()[8:] or 0) for p in hsts.split(";") if p.strip().startswith("max-age=")), 0)
+    directives = [p.strip().lower() for p in hsts.split(";")]
+    age = next((int(p[8:] or 0) for p in directives if p.startswith("max-age=")), 0)
     add("HSTS at least a year", age >= 31_536_000, hsts or "missing")
+    add("HSTS includeSubDomains and preload", {"includesubdomains", "preload"} <= set(directives), hsts or "missing")
     if shutil.which("curl"):
         tls = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--tls-max", "1.1",
                               "--max-time", "10", f"{base}/up"], capture_output=True, text=True)
@@ -153,14 +165,20 @@ def check_host(domain, app, opts):
     s, _, _, data = request(domain, "POST", "/mcp", body=rpc, headers=bogus)
     add("POST /mcp with a fake token 401", s == 401, str(s))
     add("401 body leaks nothing", not leaks(data), ",".join(leaks(data)))
+    # Rails routes /mcp/ to the same action, and Doorkeeper takes the scheme
+    # in any case; both must be refused the same way.
+    s, _, _, _ = request(domain, "POST", "/mcp/", body=rpc)
+    add("POST /mcp/ without a token 401", s == 401, str(s))
+    s, _, _, _ = request(domain, "POST", "/mcp", body=rpc, headers={"Authorization": "bearer not-a-real-token"})
+    add("lower-case bearer with a fake token 401", s == 401, str(s))
     s, _, _, _ = request(domain, "POST", "/mcp?access_token=not-a-real-token", body=rpc)
-    add("token in query string refused", s in (400, 401), str(s))
+    add("token in query string refused with 400", s == 400, str(s))
     s, _, _, _ = request(domain, "GET", "/mcp", headers=bogus)
     add("GET /mcp not served", s in (401, 404, 405), str(s))
     big = b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"' + b"a" * 1_100_000 + b'"}}'
     s, _, _, _ = request(domain, "POST", "/mcp", body=big, headers={"Content-Type": "application/json", **bogus},
                          timeout=40)
-    add("1.1 MB body refused", s in (401, 413), str(s))
+    add("1.1 MB body refused with 413", s == 413, str(s))
     s, h, _, _ = request(domain, "OPTIONS", "/mcp",
                          headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
     acao, acac = h.get("access-control-allow-origin"), h.get("access-control-allow-credentials")
@@ -220,22 +238,23 @@ def check_host(domain, app, opts):
         skip("SSO callback throttle", "--skip-throttles")
         return results
     codes = []
-    for _ in range(6):
-        s, _, _, _ = request(domain, "POST", "/oauth/register",
+    for i in range(6):
+        s, _, _, _ = request(domain, "POST", "/oauth/register/" if i % 2 else "/oauth/register",
                              body={"client_name": "rails-mcp-security-check", "token_endpoint_auth_method": "none",
                                    "redirect_uris": ["https://evil.example/cb"]})
         codes.append(s)
         if s == 429:
             break
     add("registration refuses an unlisted redirect host", codes[0] in (400, 429), f"first {codes[0]}")
-    add("registration throttle (5 per 15 min)", 429 in codes, " ".join(map(str, codes)))
+    add("registration throttle (5/15 min, either spelling)", 429 in codes, " ".join(map(str, codes)))
     codes = []
-    for _ in range(31):
-        s, _, _, _ = request(domain, "GET", f"{opts.callback_path}?state=rails-mcp-security-check&code=x")
+    for i in range(31):
+        path = opts.callback_path.rstrip("/") + ("/" if i % 2 else "")
+        s, _, _, _ = request(domain, "GET", f"{path}?state=rails-mcp-security-check&code=x")
         codes.append(s)
         if s == 429:
             break
-    add("SSO callback throttle (30 a minute)", 429 in codes,
+    add("SSO callback throttle (30/min, either spelling)", 429 in codes,
         f"429 after {codes.index(429)} hits" if 429 in codes else f"no 429 in {len(codes)} hits: {sorted(set(codes))}")
     return results
 

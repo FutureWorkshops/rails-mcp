@@ -65,8 +65,9 @@ class <%= provider_const %>ClientService
     @connection.with_lock do
       return unless @connection.token_expired?
 
-      response = Net::HTTP.post_form(
-        URI(TOKEN_URL),
+      # Short timeouts (HttpFormPost): this runs while holding the row lock.
+      response = HttpFormPost.call(
+        TOKEN_URL,
         grant_type:    "refresh_token",
         refresh_token: @connection.refresh_token,
         client_id:     AppConfig.<%= provider_slug %>_client_id,

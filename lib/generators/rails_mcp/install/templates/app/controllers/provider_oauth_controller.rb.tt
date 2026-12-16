@@ -39,8 +39,10 @@ class <%= provider_const %>OauthController < ApplicationController
       return redirect_to "/connections", alert: "Invalid OAuth state. Please try again."
     end
 
+    # The provider's error parameter is whatever the redirect carried, so it
+    # never reaches the page.
     if params[:error].present?
-      return redirect_to "/connections", alert: "<%= provider_human %> authorisation failed: #{params[:error]}"
+      return redirect_to "/connections", alert: "<%= provider_human %> authorisation was cancelled or refused. Please try again."
     end
 
     tokens   = exchange_code(params[:code])
@@ -49,8 +51,9 @@ class <%= provider_const %>OauthController < ApplicationController
     upsert_connection(current_user, tokens, identity)
     redirect_to "/connections", notice: "Connected #{identity_email(identity)}."
   rescue StandardError => e
-    Rails.logger.error("<%= provider_human %> OAuth callback failed: #{e.class}: #{e.message}")
-    redirect_to "/connections", alert: "Connection failed: #{e.message}"
+    # The class only: a message can carry the provider's response.
+    Rails.logger.error("<%= provider_human %> OAuth callback failed: #{e.class}")
+    redirect_to "/connections", alert: "Connecting <%= provider_human %> failed. Please try again."
   end
 
   def disconnect
@@ -63,8 +66,8 @@ class <%= provider_const %>OauthController < ApplicationController
   private
 
   def exchange_code(code)
-    response = Net::HTTP.post_form(
-      URI(TOKEN_URL),
+    response = HttpFormPost.call(
+      TOKEN_URL,
       grant_type:    "authorization_code",
       code:          code,
       client_id:     AppConfig.<%= provider_slug %>_client_id,
@@ -89,7 +92,10 @@ class <%= provider_const %>OauthController < ApplicationController
       "User-Agent"    => AppConfig.<%= provider_slug %>_user_agent,
       "Accept"        => "application/json"
     )
-    response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: true) { |h| h.request(req) }
+    response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == "https",
+                               open_timeout: HttpFormPost::OPEN_TIMEOUT, read_timeout: HttpFormPost::READ_TIMEOUT) do |http|
+      http.request(req)
+    end
     raise "Failed to fetch <%= provider_human %> identity: HTTP #{response.code}" if response.code != "200"
 
     JSON.parse(response.body)

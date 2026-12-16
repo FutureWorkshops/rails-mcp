@@ -28,31 +28,48 @@ module RailsMcp
     # `sso_callback_path:` if a host routes it elsewhere.
     SSO_CALLBACK_PATH = "/groundwork/callback".freeze
 
+    # Matches the Authorization header's bearer token. Doorkeeper accepts the
+    # scheme in any case, so the per-token throttle must as well.
+    BEARER = /\ABearer\s+(.+)\z/i
+
     def self.apply!(sso_callback_path: SSO_CALLBACK_PATH, **overrides)
       limits = DEFAULTS.merge(overrides)
+      sso_callback_path = normalize_path(sso_callback_path)
 
       throttle("rails_mcp/oauth/register by ip", **limits[:register_per_ip]) do |req|
-        req.ip if req.post? && req.path.end_with?("/oauth/register")
+        req.ip if req.post? && path_of(req).end_with?("/oauth/register")
       end
 
       throttle("rails_mcp/mcp by token", **limits[:mcp_per_token]) do |req|
-        if req.post? && req.path == "/mcp"
-          header = req.get_header("HTTP_AUTHORIZATION").to_s
+        if req.post? && path_of(req) == "/mcp"
+          token = req.get_header("HTTP_AUTHORIZATION").to_s[BEARER, 1]
           # Key on a digest, not the bearer token itself, so live tokens don't
           # sit in the cache store.
-          header.start_with?("Bearer ") ? Digest::SHA256.hexdigest(header.split(" ", 2).last) : nil
+          Digest::SHA256.hexdigest(token) if token
         end
       end
 
       throttle("rails_mcp/mcp by ip", **limits[:mcp_per_ip]) do |req|
-        req.ip if req.post? && req.path == "/mcp"
+        req.ip if req.post? && path_of(req) == "/mcp"
       end
 
       throttle("rails_mcp/sso callback by ip", **limits[:sso_callback_per_ip]) do |req|
-        req.ip if (req.get? || req.head?) && req.path == sso_callback_path
+        req.ip if (req.get? || req.head?) && path_of(req) == sso_callback_path
       end
 
       true
+    end
+
+    # Rails routes /mcp/ and //mcp to the same action as /mcp, so every
+    # throttle compares a normalised path. Rack::Attack already normalises
+    # PATH_INFO inside a Rails app; this doesn't rely on it.
+    def self.path_of(req)
+      normalize_path(req.path)
+    end
+
+    def self.normalize_path(path)
+      normalized = path.to_s.squeeze("/").chomp("/")
+      normalized.empty? ? "/" : normalized
     end
 
     def self.throttle(name, limit:, period:)
