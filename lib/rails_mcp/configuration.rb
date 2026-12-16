@@ -8,7 +8,19 @@ module RailsMcp
                 :trusted_redirect_hosts, :refresh_token_idle_days, :identity_status,
                 :allowed_redirect_hosts, :session_lifetime, :on_user_deactivated,
                 :mcp_max_body_bytes, :record_tool_calls, :usage_reporter, :tool_call_retention,
-                :report_tool_errors, :record_login_activity
+                :report_tool_errors, :record_login_activity, :trust_forwarded_header
+
+    # Whether Rack may take the client's address, scheme and host from the
+    # RFC 7239 Forwarded header. Off by default: Heroku's router sets
+    # X-Forwarded-For and X-Forwarded-Proto but isn't known to strip a
+    # Forwarded header the client sent, and Rack reads Forwarded first, so a
+    # client could choose the IP address the per-IP throttles and the
+    # sign-in history see. Off, the engine sets Rack::Request.forwarded_priority to
+    # [:x_forwarded] at boot. Only a host behind a proxy that writes
+    # Forwarded itself should set this to true.
+    def trust_forwarded_header
+      defined?(@trust_forwarded_header) ? @trust_forwarded_header : false
+    end
 
     # Record every SSO sign-in attempt, successful or not
     # (RailsMcp::LoginActivity): the outcome, a keyed digest of the email

@@ -49,12 +49,24 @@ RSpec.describe RailsMcp::OauthClientController do
     expect(controller_class.identity_status(user)).not_to be_memberships
   end
 
-  it "reports inactive when the IdP says so, or has no record of the user (404)" do
+  it "reports inactive when the IdP says so, or answers 404 with its own inactive answer" do
     stub_status(200, { sub: "42", active: false })
     expect(controller_class.identity_status(user)).to be_inactive
 
-    stub_status(404)
-    expect(controller_class.identity_status(user)).to be_inactive
+    stub_status(404, { sub: "42", active: false })
+    expect(controller_class.identity_status(user)).to have_attributes(status: :inactive, reason: "HTTP 404")
+  end
+
+  # A 404 from a wrong base_url, a renamed route or Heroku's "no such app"
+  # must not delete everyone's connections: only Groundwork's own answer
+  # counts, and anything else fails closed without deleting anything.
+  it "reports unknown for a 404 that isn't Groundwork's answer" do
+    [ nil, "", "<html><body>Not Found</body></html>", "Not Found", "[]", { error: "not_found" },
+      { active: true }, { active: "false" }, { active: nil } ].each do |body|
+      stub_status(404, body.nil? ? "" : body)
+      expect(controller_class.identity_status(user))
+        .to have_attributes(status: :unknown, reason: "HTTP 404 without Groundwork answer"), body.inspect
+    end
   end
 
   it "reports unknown, with a reason, for other statuses, bad bodies and network errors" do

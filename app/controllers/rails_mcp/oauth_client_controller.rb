@@ -78,9 +78,14 @@ module RailsMcp
     # follow a demotion or a removal from one organisation; an older one
     # ignores it and answers `active` alone, and only that is acted on.
     #
-    # 200 is the answer. 404 means the IdP has no record of this user
-    # authorising this app (or no such user), so it is treated as inactive.
-    # Anything else, or no answer, is :unknown, which callers refuse on.
+    # 200 is the answer. 404 with Groundwork's own JSON answer
+    # (`{"sub": "...", "active": false}`) means it has no record of this
+    # user authorising this app, or no such user, so it is inactive. Any
+    # other 404 (an empty or HTML body, Heroku's "no such app", a wrong
+    # base_url or a renamed route) is :unknown: treating it as inactive
+    # would revoke every user's tokens and delete their connections on
+    # their next refresh. Anything else, or no answer, is :unknown, which
+    # callers refuse on.
     def self.identity_status(user)
       return nil if user_status_url.blank?
       return RailsMcp::IdentityStanding.new(:unknown, reason: "user has no identity id") if user.identity_id.blank?
@@ -94,11 +99,20 @@ module RailsMcp
 
       case response.code
       when "200" then standing_from(JSON.parse(response.body))
-      when "404" then RailsMcp::IdentityStanding.new(:inactive, reason: "HTTP 404")
+      when "404" then standing_from_not_found(response.body)
       else RailsMcp::IdentityStanding.new(:unknown, reason: "HTTP #{response.code}")
       end
     rescue StandardError => e
       RailsMcp::IdentityStanding.new(:unknown, reason: e.class.name)
+    end
+
+    def self.standing_from_not_found(body)
+      answer = JSON.parse(body.to_s) rescue nil
+      if answer.is_a?(Hash) && answer["active"] == false
+        RailsMcp::IdentityStanding.new(:inactive, reason: "HTTP 404")
+      else
+        RailsMcp::IdentityStanding.new(:unknown, reason: "HTTP 404 without Groundwork answer")
+      end
     end
 
     def self.standing_from(body)

@@ -261,6 +261,28 @@ RSpec.describe "MCP JSON-RPC dispatcher", type: :request do
       expect(response.parsed_body.map { |r| r.dig("error", "code") }).to eq([ -32600, -32600 ])
     end
 
+    it "ignores a notification whose method isn't a string, instead of a 500" do
+      [ 123, [ "notifications/x" ], { "a" => 1 }, true ].each do |method|
+        mcp_call({ jsonrpc: "2.0", method: method }, token: token)
+        expect(response).to have_http_status(:no_content), method.inspect
+      end
+    end
+
+    it "answers a request whose method isn't a string with Invalid Request" do
+      [ 123, [ "tools/list" ], { "a" => 1 }, nil ].each do |method|
+        mcp_call({ jsonrpc: "2.0", id: 7, method: method }, token: token)
+        expect(response).to have_http_status(:ok), method.inspect
+        expect(response.parsed_body).to include("id" => 7)
+        expect(response.parsed_body.dig("error", "code")).to eq(-32600), method.inspect
+      end
+    end
+
+    it "keeps the rest of a batch when one entry has a non-string method" do
+      mcp_call([ { jsonrpc: "2.0", method: 123 }, { jsonrpc: "2.0", id: 1, method: "tools/list" } ], token: token)
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body.map { |r| r["id"] }).to eq([ 1 ])
+    end
+
     it "rejects an empty batch" do
       mcp_call([], token: token)
       expect(response).to have_http_status(:bad_request)

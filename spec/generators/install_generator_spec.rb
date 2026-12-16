@@ -160,6 +160,36 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
     expect_ruby_parses "app/controllers/gmail_oauth_controller.rb"
   end
 
+  # A hung provider would hold a Puma thread (and, during refresh, the
+  # connection's row lock) for Net::HTTP's default minute.
+  it "gives every provider HTTP call in the OAuth controller and client service short timeouts" do
+    helper = expect_file "app/services/http_form_post.rb", "module HttpFormPost", "OPEN_TIMEOUT = 5", "READ_TIMEOUT = 10",
+                         "open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT"
+    expect_ruby_parses "app/services/http_form_post.rb"
+    expect(helper).not_to include("<%=")
+
+    controller = File.read(File.join(dest, "app/controllers/gmail_oauth_controller.rb"))
+    service = File.read(File.join(dest, "app/services/gmail_client_service.rb"))
+    [ controller, service ].each do |body|
+      expect(body).not_to include("Net::HTTP.post_form")
+      expect(body).to include("HttpFormPost.call(")
+      expect(body.scan(/Net::HTTP\.start\(/).size).to eq(body.scan(/open_timeout: HttpFormPost::OPEN_TIMEOUT, read_timeout: HttpFormPost::READ_TIMEOUT/).size)
+    end
+    expect(controller).to include("open_timeout: HttpFormPost::OPEN_TIMEOUT, read_timeout: HttpFormPost::READ_TIMEOUT")
+  end
+
+  # Exception messages and the provider's error parameter can carry
+  # internals or attacker-chosen text, so neither reaches the page.
+  it "shows generic messages in the OAuth controller's flash and logs only the exception class" do
+    body = File.read(File.join(dest, "app/controllers/gmail_oauth_controller.rb"))
+
+    expect(body).not_to include("\#{params[:error]}")
+    expect(body).not_to include("\#{e.message}")
+    expect(body).to include("\#{e.class}")
+    expect(body).to include('alert: "Gmail authorisation was cancelled or refused. Please try again."')
+    expect(body).to include('alert: "Connecting Gmail failed. Please try again."')
+  end
+
   it "creates the Groundwork SSO controller as a thin subclass of the engine base" do
     expect_file "app/controllers/groundwork_oauth_controller.rb",
       "class GroundworkOauthController < RailsMcp::OauthClientController",
@@ -307,11 +337,61 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
     expect_file "config/environments/test.rb", "config.active_record.encryption.primary_key"
   end
 
+  # Inert without SENTRY_DSN, and scrubbed: MCP requests carry bearer
+  # tokens and tool arguments, and session cookies are replayable.
+  it "adds sentry-rails and a scrubbing Sentry initializer that does nothing without SENTRY_DSN" do
+    expect(File.read(File.join(dest, "Gemfile"))).to match(/^gem "sentry-rails"$/)
+    body = expect_file "config/initializers/sentry.rb",
+      'if ENV["SENTRY_DSN"].present?',
+      'config.dsn = ENV["SENTRY_DSN"]',
+      "config.send_default_pii = false",
+      "config.before_send",
+      "request.data         = nil",
+      "request.cookies      = nil",
+      "request.query_string = nil",
+      "authorization|cookie"
+    expect(body).to include("config.breadcrumbs_logger = [ :active_support_logger ]")
+    expect_ruby_parses "config/initializers/sentry.rb"
+  end
+
+  it "scrubs Sentry events and stays inert without SENTRY_DSN" do
+    path = File.join(dest, "config/initializers/sentry.rb")
+    options = Struct.new(:dsn, :environment, :release, :breadcrumbs_logger, :send_default_pii, :before_send, :excluded_exceptions)
+    config = nil
+    stub_const("Sentry", Module.new)
+    Sentry.define_singleton_method(:init) { |&block| config = options.new.tap { |c| c.excluded_exceptions = [] }.tap(&block) }
+
+    with_env("SENTRY_DSN" => nil) { load path }
+    expect(config).to be_nil
+
+    with_env("SENTRY_DSN" => "https://key@sentry.example/1") { load path }
+    expect(config).to have_attributes(dsn: "https://key@sentry.example/1", send_default_pii: false)
+
+    request = Struct.new(:data, :cookies, :query_string, :headers).new(
+      { "a" => 1 }, { "_session" => "x" }, "code=x",
+      { "Authorization" => "Bearer t", "Cookie" => "s=1", "X-Other-Cookie" => "c", "Accept" => "*/*" }
+    )
+    event = Struct.new(:request).new(request)
+    expect(config.before_send.call(event, {})).to be(event)
+    expect(request.to_h).to eq(data: nil, cookies: nil, query_string: nil, headers: { "Accept" => "*/*" })
+
+    no_request = Struct.new(:request).new(nil)
+    expect(config.before_send.call(no_request, {})).to be(no_request)
+  end
+
+  def with_env(values)
+    saved = values.keys.to_h { |key| [ key, ENV[key] ] }
+    values.each { |key, value| ENV[key] = value }
+    yield
+  ensure
+    saved.each { |key, value| ENV[key] = value }
+  end
+
   it "doesn't add gems twice when run again" do
     run_generator [ "Gmail" ]
 
     gemfile = File.read(File.join(dest, "Gemfile"))
-    %w[doorkeeper faraday faraday-retry rspec-rails webmock].each do |name|
+    %w[doorkeeper faraday faraday-retry rspec-rails webmock sentry-rails].each do |name|
       expect(gemfile.scan(/^\s*gem "#{name}"/).size).to eq(1), "expected #{name} once in the Gemfile"
     end
     expect(File.read(File.join(dest, "config/ci.rb")).scan("Tests: RSpec").size).to eq(1)
@@ -352,6 +432,19 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
       File.write(File.join(destination_root, "config", "environments", "production.rb"),
                  "Rails.application.configure do\nend\n")
       run_generator [ "github_api" ]
+    end
+
+    # Rails 8.1 writes assume_ssl uncommented with --skip-kamal; behind
+    # Heroku's router it makes force_ssl a no-op.
+    it "comments out an uncommented assume_ssl in production.rb" do
+      prod = File.join(destination_root, "config/environments/production.rb")
+      File.write(prod, "Rails.application.configure do\n  # Behind an SSL proxy.\n  config.assume_ssl = true\nend\n")
+      run_generator [ "github_api" ]
+
+      body = File.read(prod)
+      expect(body).not_to match(/^\s*config\.assume_ssl/)
+      expect(body).to include("  # config.assume_ssl = true\n")
+      expect_ruby_parses "config/environments/production.rb"
     end
 
     it "normalises to CamelCase for class names and snake_case for file paths" do

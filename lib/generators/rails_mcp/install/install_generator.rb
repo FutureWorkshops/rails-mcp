@@ -7,7 +7,7 @@ module RailsMcp
     # Gemfile pinned to a release tag (never a branch, see README ->
     # Versioning):
     #
-    #   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.5.1"
+    #   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v1.6.0"
     #
     #   bin/rails generate rails_mcp:install <Provider>
     #
@@ -63,6 +63,7 @@ module RailsMcp
         gem "doorkeeper",       "~> 5.8" unless gem_listed?("doorkeeper")
         gem "faraday",          "~> 2.9" unless gem_listed?("faraday")
         gem "faraday-retry"              unless gem_listed?("faraday-retry")
+        gem "sentry-rails"               unless gem_listed?("sentry-rails")
 
         return if gem_listed?("rspec-rails")
 
@@ -116,6 +117,9 @@ module RailsMcp
       def copy_service
         template "app/services/provider_client_service.rb.tt",
                  "app/services/#{provider_slug}_client_service.rb"
+        # Form POST with short timeouts, used by the OAuth controller and the
+        # client service for every call to the provider's token endpoint.
+        copy_file "app/services/http_form_post.rb", "app/services/http_form_post.rb"
       end
 
       def copy_mcp_layer
@@ -137,6 +141,9 @@ module RailsMcp
         # Mcp::Registry / Mcp::*Tool constants are never autoloaded and every
         # request that resolves tools 500s with `uninitialized constant Mcp`.
         template "config/initializers/zeitwerk.rb.tt",                 "config/initializers/zeitwerk.rb"
+        # Error monitoring (README row 10): inert until SENTRY_DSN is set,
+        # and scrubs tokens, cookies and request bodies when it is.
+        copy_file "config/initializers/sentry.rb",                     "config/initializers/sentry.rb"
       end
 
       def copy_views
@@ -206,6 +213,10 @@ module RailsMcp
           # --- end rails_mcp:install additions ---
 
         RUBY
+
+        # Rails 8.1 writes `config.assume_ssl = true` uncommented when Kamal
+        # is skipped. Behind Heroku's router it turns force_ssl into a no-op.
+        gsub_file prod_path, /^(\s*)(config\.assume_ssl\s*=\s*true.*)$/, '\1# \2'
 
         inject_into_file prod_path, block, after: "Rails.application.configure do\n"
       end
@@ -342,9 +353,10 @@ module RailsMcp
             7. bin/rails server  →  visit /sign_in, complete the OAuth dance,
                smoke test from Claude Desktop at https://<APP_HOST>/mcp.
 
-            8. (Recommended) Wire up error monitoring. Add `gem "sentry-rails"`
-               and configure it per the Sentry Rails docs — see
-               BUILDING_A_HOST.md in the engine repo → Error monitoring.
+            8. Create a Sentry project and set SENTRY_DSN on Heroku. The
+               generated config/initializers/sentry.rb does nothing until it
+               is set. See BUILDING_A_HOST.md in the engine repo, Error
+               monitoring.
 
             9. Heroku deploy — see BUILDING_A_HOST.md in the engine repo →
                Heroku deploy. Then schedule the daily usage report:
