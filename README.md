@@ -18,7 +18,7 @@ To add the engine to an app you've already created, use the install generator di
 ```sh
 # In a fresh Rails app, after adding the engine to the Gemfile pinned to a
 # release tag (see Versioning):
-#   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.0"
+#   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.1"
 bundle install
 bin/rails generate rails_mcp:install <Provider>
 ```
@@ -49,7 +49,7 @@ Hosts pin the engine **by tag**, never by branch:
 
 ```ruby
 # Gemfile
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.0"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.1"
 ```
 
 `branch: "main"` (or no ref at all) means whatever was last merged reaches production on the host's next `bundle update`, unreviewed by the host and with no record of which engine a deploy ran. A tag makes each engine upgrade a deliberate, reviewable Gemfile change in the host. To upgrade, read the CHANGELOG entries between your tag and the new one, follow any "Upgrading" steps, bump the tag and run `bundle update rails_mcp`.
@@ -60,7 +60,7 @@ Releasing: merge the release PR (it bumps `lib/rails_mcp/version.rb` and `RAILS_
 
 ```ruby
 # Gemfile (pin to a release tag, see Versioning)
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.0"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.1"
 
 # config/routes.rb
 mount RailsMcp::Engine => "/"
@@ -253,7 +253,7 @@ Defaults (override by passing kwargs to `apply!`):
 
 Every throttle matches the path with repeated and trailing slashes removed, since Rails routes `/mcp/` and `//mcp` to the same action as `/mcp`. The per-token key is a SHA-256 digest of the bearer token, read whatever the case of the `Bearer` scheme, as Doorkeeper does.
 
-**Error monitoring:** the engine itself doesn't ship an error reporter, but since 1.6.0 the install generator adds `gem "sentry-rails"` and writes `config/initializers/sentry.rb`. It does nothing until `SENTRY_DSN` is set, and when it is, it sends no default PII and drops request bodies, cookies, query strings and the `Authorization` and `Cookie` headers from every event. Older hosts should copy it from `lib/generators/rails_mcp/install/templates/config/initializers/sentry.rb`. Whatever reporter a host uses, scrub bearer tokens and other secrets so request data and breadcrumbs don't leak credentials.
+**Error monitoring:** the engine itself doesn't ship an error reporter, but since 1.6.0 the install generator adds `gem "sentry-rails"` and writes `config/initializers/sentry.rb`. It does nothing until `SENTRY_DSN` is set. When it is, it sends errors only (no performance tracing, profiling, logs, metrics, session tracking or breadcrumbs), no default PII and no local variables, drops request bodies, cookies, query strings and the `Authorization` and `Cookie` headers from every event, and redacts credentials and filtered parameters from messages, extra data and contexts. That matches what the FW privacy policies promise Sentry receives, so change the policy in the same commit as anything that loosens it. Since 2.0.1 the generator also writes `spec/initializers/sentry_spec.rb`, which holds the initializer to this. Older hosts should copy both from `lib/generators/rails_mcp/install/templates/`. Whatever reporter a host uses, scrub bearer tokens and other secrets so request data and breadcrumbs don't leak credentials.
 
 Tool failures reach the reporter through `Rails.error`: a tool that raises still answers the client with `isError: true` and HTTP 200, so the engine reports any failure that `tool_error_handler` doesn't map (returns nil for), with the tool's name and never its arguments or result. `ArgumentError`, which tools use for the caller's bad input, is only logged. Errors the handler maps aren't reported by the engine, so a handler that wants one in Sentry reports it itself, which is also how to keep a sensitive exception message out: report a scrubbed stand-in. `config.report_tool_errors = false` turns the engine's reporting off.
 
@@ -273,7 +273,7 @@ These are environment- or identity-provider-specific, so they have to live in th
 | 8 | **Doorkeeper `force_ssl_in_redirect_uri`.** `{ \|uri\| RailsMcp::RedirectUris.force_ssl?(uri) }`: https in production except loopback, where Claude Code listens. If you ever introduce a staging environment with `RAILS_ENV` != `production`, switch to an explicit rule so staging doesn't accept plain-`http://` redirect URIs. | host `config/initializers/doorkeeper.rb` |
 | 8a | **Doorkeeper `access_token_methods :from_bearer_authorization`**, so no Doorkeeper-protected endpoint accepts a token in the URL. | host `config/initializers/doorkeeper.rb` |
 | 9 | **Rate limit middleware** (Rack::Attack) — see *Opt-in helpers* above. | host `config/application.rb` + initializer |
-| 10 | **Error monitoring.** Set `SENTRY_DSN`: the generator adds `gem "sentry-rails"` and a scrubbing `config/initializers/sentry.rb` that does nothing without it. Hosts generated before 1.6.0 add both themselves. The engine ships no reporter. | host `Gemfile` + initializer, `SENTRY_DSN` |
+| 10 | **Error monitoring.** Set `SENTRY_DSN`: the generator adds `gem "sentry-rails"` and an errors-only, scrubbing `config/initializers/sentry.rb` (with `spec/initializers/sentry_spec.rb`) that does nothing without it. Hosts generated before 2.0.1 copy both from the generator templates. The engine ships no reporter. | host `Gemfile` + initializer, `SENTRY_DSN` |
 | 11 | **Identity-provider OAuth state validation.** Generate `SecureRandom.hex(16)` (or larger) into `session[:<provider>_oauth_state]` on `/connect`, compare on callback (and `session.delete` the key — single use). | host `app/controllers/<provider>_oauth_controller.rb` |
 | 12 | **Token refresh locking on the host's connection model.** Wrap the refresh attempt in `connection.with_lock` so concurrent MCP requests don't both hit the identity provider's token endpoint. | host `app/services/<provider>_client_service.rb` |
 | 13 | **Production credentials key not in git.** `config/master.key` and `config/credentials/production.key` must be `.gitignore`d. Active Record encryption keys live in the credentials file, not committed. | host `.gitignore` + `config/credentials/` |
