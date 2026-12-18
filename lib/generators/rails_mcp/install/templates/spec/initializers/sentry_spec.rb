@@ -16,10 +16,11 @@ RSpec.describe "Sentry initializer" do
     ENV["SENTRY_DSN"] = previous
   end
 
-  def scrubbed_event(error = RuntimeError.new("upstream failed: Authorization: Basic #{basic_credentials}"))
+  def scrubbed_event(error = RuntimeError.new("upstream failed: Authorization: Basic #{basic_credentials}"),
+                     url: "https://mcp.example.com/oauth/callback?code=secret-code&state=s")
     event = Sentry::Client.new(config).event_from_exception(error)
     event.rack_env = Rack::MockRequest.env_for(
-      "https://mcp.example.com/oauth/callback?code=secret-code&state=s",
+      url,
       method: "POST",
       input: { arguments: "user content" }.to_json,
       "CONTENT_TYPE" => "application/json",
@@ -81,6 +82,22 @@ RSpec.describe "Sentry initializer" do
 
       expect(event.exception.values.last.value).to start_with("upstream failed: Authorization: Basic [Filtered]")
       expect(payload).not_to include(basic_credentials, "secret-access", "secret-extra")
+      expect(payload).to include("list-things")
+    end
+
+    it "replaces email addresses with [email] in messages, the URL, extra data and contexts" do
+      event = scrubbed_event(RuntimeError.new("no mailbox for jo.bloggs+mcp@example.co.uk"),
+                             url: "https://mcp.example.com/people/jo.bloggs+mcp@example.co.uk")
+      event.message = "lookup failed for jo.bloggs+mcp@example.co.uk"
+      event.extra = { recipients: [ "ann@example.com", { cc: "bob@example.org" } ] }
+      event.contexts = event.contexts.merge("rails.error" => { "detail" => "owner ann@example.com", "tool" => "list-things" })
+      event = config.before_send.call(event, {})
+      payload = event.to_h.to_json
+
+      expect(event.exception.values.last.value).to start_with("no mailbox for [email]")
+      expect(event.message).to eq("lookup failed for [email]")
+      expect(event.request.url).to eq("https://mcp.example.com/people/[email]")
+      expect(payload).not_to include("example.co.uk", "ann@example.com", "bob@example.org")
       expect(payload).to include("list-things")
     end
   end

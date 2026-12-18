@@ -1,5 +1,5 @@
 # Sentry error reporting: the rails_mcp standard (the engine's generator
-# template). Hosts generated before 2.0.1 should copy this file.
+# template). Hosts generated before 2.0.2 should copy this file.
 #
 # Initialised only when SENTRY_DSN is set, so development, test and an app
 # without a Sentry project stay quiet. sentry-rails subscribes to Rails.error,
@@ -18,6 +18,11 @@
 #     Authorization and Cookie headers, and redacts credentials and filtered
 #     parameters (config.filter_parameters) from messages, exception
 #     messages, extra data and contexts.
+#   - no email addresses: provider APIs put them in error messages ("no
+#     mailbox for jo@example.com"), so before_send replaces any it finds in
+#     messages, exception messages, the request URL, extra data and contexts
+#     with [email]. The policy promises at most an internal user or account
+#     number.
 #   - no breadcrumbs: outbound HTTP breadcrumbs would carry provider
 #     data, and Active Support ones carry SQL and cache keys (the sign-in
 #     throttle keys hold IP addresses).
@@ -46,7 +51,15 @@ if ENV["SENTRY_DSN"].present?
 
     parameter_filter = ActiveSupport::ParameterFilter.new(Rails.application.config.filter_parameters)
     credential       = %r{\b(Basic|Bearer)\s+[A-Za-z0-9+/=._~-]+}i
-    redact           = ->(text) { text.is_a?(String) ? text.gsub(credential, '\1 [Filtered]') : text }
+    email            = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/
+    redact           = lambda do |value|
+      case value
+      when String then value.gsub(credential, '\1 [Filtered]').gsub(email, "[email]")
+      when Hash   then value.transform_values { |v| redact.(v) }
+      when Array  then value.map { |v| redact.(v) }
+      else value
+      end
+    end
 
     config.before_send = lambda do |event, _hint|
       if (request = event.request)
@@ -54,10 +67,11 @@ if ENV["SENTRY_DSN"].present?
         request.cookies      = nil
         request.query_string = nil
         request.headers      = (request.headers || {}).reject { |key, _| key.to_s.match?(/authorization|cookie/i) }
+        request.url          = redact.(request.url)
       end
       event.message  = redact.(event.message)
-      event.extra    = parameter_filter.filter(event.extra)    if event.extra.is_a?(Hash)
-      event.contexts = parameter_filter.filter(event.contexts) if event.contexts.is_a?(Hash)
+      event.extra    = redact.(parameter_filter.filter(event.extra))    if event.extra.is_a?(Hash)
+      event.contexts = redact.(parameter_filter.filter(event.contexts)) if event.contexts.is_a?(Hash)
       if event.respond_to?(:exception)
         event.exception&.values&.each { |exception| exception.value = redact.(exception.value) }
       end

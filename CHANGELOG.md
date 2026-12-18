@@ -2,6 +2,17 @@
 
 All notable changes to the `rails_mcp` engine. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the engine uses [Semantic Versioning](https://semver.org): see README, **Versioning**. Hosts pin a release tag (`tag: "vX.Y.Z"`), never `branch: "main"`.
 
+## [2.0.2] - 2026-12-18
+
+Backward compatible: nothing in the engine changes, and hosts upgrade by bumping the tag.
+
+### Security
+- The generated `config/initializers/sentry.rb` replaces email addresses with `[email]` in messages, exception messages, the request URL, extra data and contexts, including inside nested hashes and arrays. Provider APIs put addresses in their error messages ("no mailbox for jo@example.com"), and the FW privacy policies promise Sentry receives at most an internal user or account number. Until now only `Basic`/`Bearer` credentials and filtered parameter keys were redacted, so an address in an error message reached Sentry.
+- The generated `spec/initializers/sentry_spec.rb` has a new example that fails if the initializer stops doing this.
+
+### Upgrading
+Nothing is required, but every host should pick this up. Copy the `email` pattern, the new `redact` lambda and the `request.url` line from `lib/generators/rails_mcp/install/templates/config/initializers/sentry.rb`, wrap the `extra` and `contexts` filters in `redact.(...)` as the template does, and copy the new example from `spec/initializers/sentry_spec.rb`.
+
 ## [2.0.1] - 2026-12-18
 
 Backward compatible: nothing in the engine changes, and hosts upgrade by bumping the tag. The generator's Sentry initializer becomes the standard every FW host now uses.

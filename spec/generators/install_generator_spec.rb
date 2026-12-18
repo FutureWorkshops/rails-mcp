@@ -357,13 +357,15 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
       "request.data         = nil",
       "request.cookies      = nil",
       "request.query_string = nil",
-      "authorization|cookie"
+      "authorization|cookie",
+      '"[email]"'
     expect(body).not_to include(":active_support_logger", ":http_logger", "traces_sample_rate   =")
     expect_ruby_parses "config/initializers/sentry.rb"
 
     expect_file "spec/initializers/sentry_spec.rb",
       "sends errors only: no tracing, profiling, logs, metrics or sessions",
-      "drops request bodies, cookies, query strings, auth headers and IP addresses"
+      "drops request bodies, cookies, query strings, auth headers and IP addresses",
+      "replaces email addresses with [email]"
     expect_ruby_parses "spec/initializers/sentry_spec.rb"
   end
 
@@ -405,21 +407,26 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
     expect(config.before_send_log.call(:log)).to be_nil
     expect(config.before_send_metric.call(:metric)).to be_nil
 
-    request = Struct.new(:data, :cookies, :query_string, :headers).new(
+    request = Struct.new(:data, :cookies, :query_string, :headers, :url).new(
       { "a" => 1 }, { "_session" => "x" }, "code=x",
-      { "Authorization" => "Bearer t", "Cookie" => "s=1", "X-Other-Cookie" => "c", "Accept" => "*/*" }
+      { "Authorization" => "Bearer t", "Cookie" => "s=1", "X-Other-Cookie" => "c", "Accept" => "*/*" },
+      "https://mcp.example.com/people/jo@example.com"
     )
-    exception = Struct.new(:value).new("failed: Authorization: Basic dXNlcjpwYXNz")
+    exception = Struct.new(:value).new("failed for jo.bloggs+x@example.co.uk: Authorization: Basic dXNlcjpwYXNz")
     event = Struct.new(:request, :message, :extra, :contexts, :exception).new(
-      request, "Bearer abc.def", { "api_secret" => "s" }, { "rails.error" => { "access_token" => "t", "tool" => "x" } },
+      request, "Bearer abc.def from ann@example.com",
+      { "api_secret" => "s", "recipients" => [ "bob@example.org", { "cc" => "cy@example.net" } ], "count" => 2 },
+      { "rails.error" => { "access_token" => "t", "tool" => "x", "detail" => "owner ann@example.com" } },
       Struct.new(:values).new([ exception ])
     )
     expect(config.before_send.call(event, {})).to be(event)
-    expect(request.to_h).to eq(data: nil, cookies: nil, query_string: nil, headers: { "Accept" => "*/*" })
-    expect(event.message).to eq("Bearer [Filtered]")
-    expect(exception.value).to eq("failed: Authorization: Basic [Filtered]")
-    expect(event.extra).to eq("api_secret" => "[FILTERED]")
-    expect(event.contexts).to eq("rails.error" => { "access_token" => "[FILTERED]", "tool" => "x" })
+    expect(request.to_h).to eq(
+      data: nil, cookies: nil, query_string: nil, headers: { "Accept" => "*/*" }, url: "https://mcp.example.com/people/[email]"
+    )
+    expect(event.message).to eq("Bearer [Filtered] from [email]")
+    expect(exception.value).to eq("failed for [email]: Authorization: Basic [Filtered]")
+    expect(event.extra).to eq("api_secret" => "[FILTERED]", "recipients" => [ "[email]", { "cc" => "[email]" } ], "count" => 2)
+    expect(event.contexts).to eq("rails.error" => { "access_token" => "[FILTERED]", "tool" => "x", "detail" => "owner [email]" })
 
     no_request = Struct.new(:request, :message, :extra, :contexts).new(nil, nil, nil, nil)
     expect(config.before_send.call(no_request, {})).to be(no_request)
