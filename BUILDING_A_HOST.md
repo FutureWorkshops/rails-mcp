@@ -46,7 +46,7 @@ The generated app includes a `CLAUDE.md`, so every Claude Code session in it sta
 ```sh
 # In your fresh Rails app's Gemfile, pinned to the latest release tag
 # (https://github.com/FutureWorkshops/rails-mcp/releases):
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.1"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.2"
 
 bundle install
 bin/rails generate rails_mcp:install Gmail
@@ -211,6 +211,7 @@ The generator adds `gem "sentry-rails"` and writes `config/initializers/sentry.r
 - it sends errors only: no performance tracing (spans), profiling, logs, metrics or session tracking, and `before_send_transaction`, `before_send_log` and `before_send_metric` drop any that get switched on by mistake;
 - `send_default_pii` is off, so no user identity, IP address or IP-carrying headers, and stack frames carry no local variables;
 - `before_send` drops the request body, cookies and query string, and the `Authorization` and `Cookie` headers, from every event, since MCP requests carry bearer tokens and tool arguments and OAuth callbacks carry codes, and it redacts `Basic`/`Bearer` credentials and filtered parameters (`config.filter_parameters`) from messages, exception messages, extra data and contexts;
+- it replaces email addresses with `[email]` in messages, exception messages, the request URL, extra data and contexts, since provider APIs put them in error messages and the privacy policy promises at most an internal user or account number;
 - there are no breadcrumbs: outbound HTTP ones would carry provider responses, and Active Support ones carry SQL and cache keys (the sign-in throttle keys hold IP addresses).
 
 The generated `spec/initializers/sentry_spec.rb` checks all of this, so `bin/ci` fails if the initializer loosens. The privacy policy that covers the host (Groundwork's, or the host's own page) promises Sentry receives error reports and nothing else: change it in the same commit as anything that loosens the initializer.
