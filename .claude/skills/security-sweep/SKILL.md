@@ -193,6 +193,15 @@ The checklist, for each host:
   `config/environments/production.rb`, the OAuth controllers, the client
   service). Report only drift that weakens security or that the host is
   missing from a newer template.
+- **Error monitoring standard.** `config/initializers/sentry.rb` and
+  `spec/initializers/sentry_spec.rb` match the generator templates apart
+  from host-specific excluded exceptions and extra scrubbing: errors only
+  (no tracing, profiling, logs, metrics, sessions or breadcrumbs), no
+  default PII or local variables, request data scrubbed. Any loosening is a
+  finding unless the privacy policy covering the host (Groundwork's, or the
+  host's own page) says Sentry receives that data. On the platform, check
+  that `SENTRY_DSN` is set and that no `SENTRY_TRACES_SAMPLE_RATE` or
+  `SENTRY_PROFILES_SAMPLE_RATE` config var is left over.
 - **Host rules.** The rules in the generated `CLAUDE.md`: no override of
   `callback` in the SSO controller without `super`, no tokens in logs, errors
   or tool output, redirect hosts added through

@@ -337,45 +337,91 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
     expect_file "config/environments/test.rb", "config.active_record.encryption.primary_key"
   end
 
-  # Inert without SENTRY_DSN, and scrubbed: MCP requests carry bearer
-  # tokens and tool arguments, and session cookies are replayable.
-  it "adds sentry-rails and a scrubbing Sentry initializer that does nothing without SENTRY_DSN" do
+  # Inert without SENTRY_DSN; when set, errors only and scrubbed: MCP
+  # requests carry bearer tokens and tool arguments, session cookies are
+  # replayable, and the privacy policies promise error reports and nothing
+  # else.
+  it "adds sentry-rails, an errors-only scrubbing Sentry initializer and its spec" do
     expect(File.read(File.join(dest, "Gemfile"))).to match(/^gem "sentry-rails"$/)
     body = expect_file "config/initializers/sentry.rb",
       'if ENV["SENTRY_DSN"].present?',
-      'config.dsn = ENV["SENTRY_DSN"]',
+      'config.dsn         = ENV["SENTRY_DSN"]',
       "config.send_default_pii = false",
+      "config.data_collection.stack_frame_variables = false",
+      "config.breadcrumbs_logger = []",
+      "config.traces_sample_rate      = nil",
+      "config.profiles_sample_rate    = nil",
+      "config.auto_session_tracking   = false",
+      "config.enabled_patches        -= [ :logger ]",
       "config.before_send",
       "request.data         = nil",
       "request.cookies      = nil",
       "request.query_string = nil",
       "authorization|cookie"
-    expect(body).to include("config.breadcrumbs_logger = [ :active_support_logger ]")
+    expect(body).not_to include(":active_support_logger", ":http_logger", "traces_sample_rate   =")
     expect_ruby_parses "config/initializers/sentry.rb"
+
+    expect_file "spec/initializers/sentry_spec.rb",
+      "sends errors only: no tracing, profiling, logs, metrics or sessions",
+      "drops request bodies, cookies, query strings, auth headers and IP addresses"
+    expect_ruby_parses "spec/initializers/sentry_spec.rb"
   end
 
-  it "scrubs Sentry events and stays inert without SENTRY_DSN" do
+  it "scrubs Sentry events, sends nothing but errors and stays inert without SENTRY_DSN" do
     path = File.join(dest, "config/initializers/sentry.rb")
-    options = Struct.new(:dsn, :environment, :release, :breadcrumbs_logger, :send_default_pii, :before_send, :excluded_exceptions)
+    data_collection = Struct.new(:stack_frame_variables).new(true)
+    options = Struct.new(
+      :dsn, :environment, :release, :send_default_pii, :data_collection, :breadcrumbs_logger, :before_breadcrumb,
+      :traces_sample_rate, :profiles_sample_rate, :auto_session_tracking, :enabled_patches,
+      :before_send_transaction, :before_send_log, :before_send_metric, :before_send, :excluded_exceptions
+    )
+    # A generated host's filter_parameter_logging.rb (the Rails default list).
+    allow(Rails.application.config).to receive(:filter_parameters)
+      .and_return(%i[passw email secret token _key crypt salt certificate otp ssn cvv cvc])
     config = nil
     stub_const("Sentry", Module.new)
-    Sentry.define_singleton_method(:init) { |&block| config = options.new.tap { |c| c.excluded_exceptions = [] }.tap(&block) }
+    Sentry.define_singleton_method(:init) do |&block|
+      config = options.new.tap do |c|
+        c.data_collection = data_collection
+        c.enabled_patches = %i[redis puma http logger]
+        c.traces_sample_rate = 1.0
+        c.auto_session_tracking = true
+        c.excluded_exceptions = []
+      end.tap(&block)
+    end
 
     with_env("SENTRY_DSN" => nil) { load path }
     expect(config).to be_nil
 
     with_env("SENTRY_DSN" => "https://key@sentry.example/1") { load path }
-    expect(config).to have_attributes(dsn: "https://key@sentry.example/1", send_default_pii: false)
+    expect(config).to have_attributes(
+      dsn: "https://key@sentry.example/1", send_default_pii: false, breadcrumbs_logger: [],
+      traces_sample_rate: nil, profiles_sample_rate: nil, auto_session_tracking: false,
+      enabled_patches: %i[redis puma http]
+    )
+    expect(data_collection.stack_frame_variables).to be(false)
+    expect(config.before_breadcrumb.call(:crumb, {})).to be_nil
+    expect(config.before_send_transaction.call(:transaction, {})).to be_nil
+    expect(config.before_send_log.call(:log)).to be_nil
+    expect(config.before_send_metric.call(:metric)).to be_nil
 
     request = Struct.new(:data, :cookies, :query_string, :headers).new(
       { "a" => 1 }, { "_session" => "x" }, "code=x",
       { "Authorization" => "Bearer t", "Cookie" => "s=1", "X-Other-Cookie" => "c", "Accept" => "*/*" }
     )
-    event = Struct.new(:request).new(request)
+    exception = Struct.new(:value).new("failed: Authorization: Basic dXNlcjpwYXNz")
+    event = Struct.new(:request, :message, :extra, :contexts, :exception).new(
+      request, "Bearer abc.def", { "api_secret" => "s" }, { "rails.error" => { "access_token" => "t", "tool" => "x" } },
+      Struct.new(:values).new([ exception ])
+    )
     expect(config.before_send.call(event, {})).to be(event)
     expect(request.to_h).to eq(data: nil, cookies: nil, query_string: nil, headers: { "Accept" => "*/*" })
+    expect(event.message).to eq("Bearer [Filtered]")
+    expect(exception.value).to eq("failed: Authorization: Basic [Filtered]")
+    expect(event.extra).to eq("api_secret" => "[FILTERED]")
+    expect(event.contexts).to eq("rails.error" => { "access_token" => "[FILTERED]", "tool" => "x" })
 
-    no_request = Struct.new(:request).new(nil)
+    no_request = Struct.new(:request, :message, :extra, :contexts).new(nil, nil, nil, nil)
     expect(config.before_send.call(no_request, {})).to be(no_request)
   end
 

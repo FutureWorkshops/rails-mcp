@@ -46,7 +46,7 @@ The generated app includes a `CLAUDE.md`, so every Claude Code session in it sta
 ```sh
 # In your fresh Rails app's Gemfile, pinned to the latest release tag
 # (https://github.com/FutureWorkshops/rails-mcp/releases):
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.0"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.1"
 
 bundle install
 bin/rails generate rails_mcp:install Gmail
@@ -63,7 +63,7 @@ The argument is your provider's name. `Gmail`, `gmail`, `github_api`, `XeroPayro
 | Models | `app/models/<provider>_connection.rb` (STI subclass of `RailsMcp::Connection`) |
 | Services | `app/services/<provider>_client_service.rb` (Faraday with timeouts + token refresh under `with_lock` + permanent-error handling + `ReconnectRequired` exception), `app/services/http_form_post.rb` (form POST with 5s open and 10s read timeouts, for the token exchange and refresh) |
 | MCP | `app/mcp/<provider>_tool.rb` (host tool base), `app/mcp/<provider>_api_error.rb`, `app/mcp/registry.rb` (empty `ALL_TOOLS`), `app/mcp/tools/.keep` |
-| Initializers | `rails_mcp.rb`, `doorkeeper.rb`, `rack_attack.rb`, `content_security_policy.rb`, `app_config.rb`, `zeitwerk.rb` (maps `app/mcp/*` → `Mcp::` namespace), `sentry.rb` (does nothing without `SENTRY_DSN`; scrubs request data, cookies, query strings and the `Authorization` and `Cookie` headers) |
+| Initializers | `rails_mcp.rb`, `doorkeeper.rb`, `rack_attack.rb`, `content_security_policy.rb`, `app_config.rb`, `zeitwerk.rb` (maps `app/mcp/*` → `Mcp::` namespace), `sentry.rb` (does nothing without `SENTRY_DSN`; errors only, no tracing, profiling, logs or breadcrumbs; scrubs request data, cookies, query strings and the `Authorization` and `Cookie` headers) |
 | Views | `layouts/application.html.erb`, `shared/_cowork_tokens.html.erb` (Groundwork design tokens), `_lockup.html.erb`, `_flash.html.erb`, `sessions/new`, `connections/index`, `tools/index`, `doorkeeper/authorizations/new` |
 | Patches | `config/application.rb` (Rack::Attack middleware), `config/environments/production.rb` (`force_ssl`, with any uncommented `config.assume_ssl = true` commented out; HSTS, `config.hosts`, mailer host) |
 | Database | production on the single Heroku `DATABASE_URL`: `database.yml`, `cache.yml`, `cable.yml` and `production.rb` lose the separate cache/queue/cable databases, and the Solid Cache, Queue and Cable tables become migrations in `db/migrate/` |
@@ -208,11 +208,14 @@ Visit `http://localhost:3000`, sign in via Groundwork, connect the provider acco
 
 The generator adds `gem "sentry-rails"` and writes `config/initializers/sentry.rb`. It does nothing until `SENTRY_DSN` is set, so development and test stay quiet. When it is set:
 
-- `send_default_pii` is off;
-- `before_send` drops the request body, cookies and query string, and the `Authorization` and `Cookie` headers, from every event, since MCP requests carry bearer tokens and tool arguments and OAuth callbacks carry codes;
-- outbound HTTP breadcrumbs are off, so provider responses don't end up in error reports.
+- it sends errors only: no performance tracing (spans), profiling, logs, metrics or session tracking, and `before_send_transaction`, `before_send_log` and `before_send_metric` drop any that get switched on by mistake;
+- `send_default_pii` is off, so no user identity, IP address or IP-carrying headers, and stack frames carry no local variables;
+- `before_send` drops the request body, cookies and query string, and the `Authorization` and `Cookie` headers, from every event, since MCP requests carry bearer tokens and tool arguments and OAuth callbacks carry codes, and it redacts `Basic`/`Bearer` credentials and filtered parameters (`config.filter_parameters`) from messages, exception messages, extra data and contexts;
+- there are no breadcrumbs: outbound HTTP ones would carry provider responses, and Active Support ones carry SQL and cache keys (the sign-in throttle keys hold IP addresses).
 
-sentry-rails subscribes to `Rails.error`, so the tool failures the engine reports reach Sentry with no other wiring. Create a Sentry project for the host and set `SENTRY_DSN` on Heroku (see Heroku deploy below). Without it, tool failures reach no one. Keep the scrubbing if you change the initializer.
+The generated `spec/initializers/sentry_spec.rb` checks all of this, so `bin/ci` fails if the initializer loosens. The privacy policy that covers the host (Groundwork's, or the host's own page) promises Sentry receives error reports and nothing else: change it in the same commit as anything that loosens the initializer.
+
+sentry-rails subscribes to `Rails.error`, so the tool failures the engine reports reach Sentry with no other wiring. Create a Sentry project for the host and set `SENTRY_DSN` on Heroku (see Heroku deploy below). Without it, tool failures reach no one. Keep the scrubbing and the spec if you change the initializer.
 
 ---
 

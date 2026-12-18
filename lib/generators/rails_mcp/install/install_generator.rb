@@ -7,7 +7,7 @@ module RailsMcp
     # Gemfile pinned to a release tag (never a branch, see README ->
     # Versioning):
     #
-    #   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.0"
+    #   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.1"
     #
     #   bin/rails generate rails_mcp:install <Provider>
     #
@@ -142,7 +142,9 @@ module RailsMcp
         # request that resolves tools 500s with `uninitialized constant Mcp`.
         template "config/initializers/zeitwerk.rb.tt",                 "config/initializers/zeitwerk.rb"
         # Error monitoring (README row 10): inert until SENTRY_DSN is set,
-        # and scrubs tokens, cookies and request bodies when it is.
+        # and when it is, errors only (no tracing, profiling, logs or
+        # breadcrumbs) with tokens, cookies and request bodies scrubbed.
+        # spec/initializers/sentry_spec.rb (set_up_specs) holds it to that.
         copy_file "config/initializers/sentry.rb",                     "config/initializers/sentry.rb"
       end
 
@@ -271,6 +273,7 @@ module RailsMcp
         copy_file "rspec_options",          ".rspec",                skip: true
         copy_file "spec/spec_helper.rb",    "spec/spec_helper.rb",   skip: true
         copy_file "spec/rails_helper.rb",   "spec/rails_helper.rb",  skip: true
+        copy_file "spec/initializers/sentry_spec.rb", "spec/initializers/sentry_spec.rb", skip: true
         create_file "spec/support/.keep", "", skip: true
 
         if destination_exist?("config/ci.rb") && !destination_read("config/ci.rb").include?("rspec")

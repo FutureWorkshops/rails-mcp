@@ -2,6 +2,19 @@
 
 All notable changes to the `rails_mcp` engine. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the engine uses [Semantic Versioning](https://semver.org): see README, **Versioning**. Hosts pin a release tag (`tag: "vX.Y.Z"`), never `branch: "main"`.
 
+## [2.0.1] - 2026-12-18
+
+Backward compatible: nothing in the engine changes, and hosts upgrade by bumping the tag. The generator's Sentry initializer becomes the standard every FW host now uses.
+
+### Changed
+- The generated `config/initializers/sentry.rb` sends errors only and nothing else, which is what the FW privacy policies promise: no performance tracing (spans), profiling, logs, metrics or session tracking, with `before_send_transaction`, `before_send_log` and `before_send_metric` hooks that drop any that get switched on by mistake. It also stops recording breadcrumbs (Active Support breadcrumbs carried SQL and cache keys, and the sign-in throttle keys hold IP addresses), stops collecting stack frame local variables, and redacts `Basic`/`Bearer` credentials and filtered parameters from messages, exception messages, extra data and contexts.
+- The generator writes `spec/initializers/sentry_spec.rb`, which fails `bin/ci` if the initializer loosens.
+- README (**Error monitoring**, host-only row 10) and BUILDING_A_HOST.md section 7 describe the standard.
+- The `/security-sweep` skill checks each host's Sentry initializer, spec and config vars against the standard.
+
+### Upgrading
+Nothing is required. To match the standard, copy `config/initializers/sentry.rb` and `spec/initializers/sentry_spec.rb` from `lib/generators/rails_mcp/install/templates/`, keep any host-specific excluded exceptions or scrubbing, and remove `stackprof` from the Gemfile if it was only there for Sentry profiling.
+
 ## [2.0.0] - 2026-12-16
 
 Major: one engine migration, which the release phase (`release: bin/rails db:migrate`) applies on deploy, and a refresh token used a second time is now refused where 1.6.0 could accept it. Read **Upgrading** before bumping the tag.
