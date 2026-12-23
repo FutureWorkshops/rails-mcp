@@ -33,6 +33,21 @@ RSpec.describe "script/security-check" do
     expect(out.strip).to eq("('gmail-mcp.fws.io', 'gmail-mcp-rails') ('xero-mcp.fws.io', None)")
   end
 
+  it "parses a host's body cap, and refuses one that isn't DOMAIN=MB" do
+    out, err, status = python(<<~PY)
+      print(s.parse_max_body('Xero-MCP.fws.io=6'), s.parse_max_body('x.test=4.5MB'))
+      for bad in ['xero-mcp.fws.io', '=6', 'x.test=0', 'x.test=lots']:
+          try:
+              s.parse_max_body(bad)
+              print('accepted', bad)
+          except s.argparse.ArgumentTypeError:
+              pass
+    PY
+
+    expect(status).to be_success, err
+    expect(out.strip).to eq("('xero-mcp.fws.io', 6.0) ('x.test', 4.5)")
+  end
+
   it "spots leaked stack traces" do
     out, err, status = python("print(s.leaks(b'NoMethodError in /app/vendor/bundle'), s.leaks(b'{\"error\":\"invalid_grant\"}'))")
 
@@ -43,7 +58,7 @@ RSpec.describe "script/security-check" do
   # A fake host: `good` answers as an engine host should; otherwise it has
   # the gaps the checks must catch (401 instead of 400 and 413, HSTS without
   # includeSubDomains and preload, throttles that only match the exact path).
-  def fake_host_results(good:)
+  def fake_host_results(good:, cap_mb: 1, max_body: nil)
     python(<<~PY)
       import argparse, collections, json
       good = #{good ? 'True' : 'False'}
@@ -58,7 +73,7 @@ RSpec.describe "script/security-check" do
           if bare.rstrip("/") == "/mcp" and method == "POST":
               if "access_token=" in path:
                   return (400 if good else 401), {}, [], b""
-              if isinstance(body, bytes) and len(body) > 1_000_000:
+              if isinstance(body, bytes) and len(body) > #{cap_mb} * 1024 * 1024:
                   return (413 if good else 401), {}, [], b""
               return 401, {"www-authenticate": 'Bearer resource_metadata="https://h.test/.well-known/oauth-protected-resource"'}, [], b""
           if bare.rstrip("/") in ("/oauth/register", "/groundwork/callback"):
@@ -72,7 +87,7 @@ RSpec.describe "script/security-check" do
 
       s.request = fake
       s.shutil.which = lambda name: None
-      opts = argparse.Namespace(skip_throttles=False, callback_path="/groundwork/callback")
+      opts = argparse.Namespace(skip_throttles=False, callback_path="/groundwork/callback"#{", max_body={'h.test': #{max_body}}" if max_body})
       print(json.dumps({r["check"]: r["status"] for r in s.check_host("h.test", None, opts)}))
     PY
   end
@@ -89,6 +104,16 @@ RSpec.describe "script/security-check" do
       "registration throttle (5/15 min, either spelling)" => "FAIL",
       "SSO callback throttle (30/min, either spelling)" => "FAIL"
     )
+  end
+
+  it "sends 10% over a raised body cap, so a host with a larger cap can pass" do
+    out, err, status = fake_host_results(good: true, cap_mb: 6)
+    expect(status).to be_success, err
+    expect(JSON.parse(out)).to include("1.1 MB body refused with 413" => "FAIL")
+
+    out, err, status = fake_host_results(good: true, cap_mb: 6, max_body: 6)
+    expect(status).to be_success, err
+    expect(JSON.parse(out)).to include("6.6 MB body refused with 413" => "ok")
   end
 
   it "passes those checks, and the trailing-slash and lower-case bearer probes, on a host that gets them right" do

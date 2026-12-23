@@ -27,6 +27,8 @@ RSpec.describe "Sentry initializer" do
       "HTTP_AUTHORIZATION" => "Bearer secret-token",
       "HTTP_COOKIE" => "_session=secret-cookie",
       "HTTP_X_FORWARDED_FOR" => "203.0.113.9",
+      "HTTP_REFERER" => "https://mcp.example.com/oauth/authorize?client_id=c&state=secret-state",
+      "HTTP_ORIGIN" => "https://claude.ai",
       "HTTP_USER_AGENT" => "Claude-User"
     )
     event.contexts = event.contexts.merge("rails.error" => { "access_token" => "secret-access", "tool" => "list-things" })
@@ -63,7 +65,7 @@ RSpec.describe "Sentry initializer" do
       expect(config.data_collection.collect_stack_frame_variables?).to be(false)
     end
 
-    it "drops request bodies, cookies, query strings, auth headers and IP addresses" do
+    it "drops request bodies, cookies, query strings, auth and referer headers and IP addresses" do
       event = scrubbed_event
       request = event.request
       payload = event.to_h.to_json
@@ -71,8 +73,8 @@ RSpec.describe "Sentry initializer" do
       expect(request.data).to be_nil
       expect(request.cookies).to be_nil
       expect(request.query_string).to be_nil
-      expect(request.headers.keys.map(&:downcase)).not_to include("authorization", "cookie")
-      expect(payload).not_to include("secret-code", "secret-token", "secret-cookie", "user content", "203.0.113.9")
+      expect(request.headers.keys.map(&:downcase)).not_to include("authorization", "cookie", "referer", "origin")
+      expect(payload).not_to include("secret-code", "secret-token", "secret-cookie", "secret-state", "user content", "203.0.113.9")
       expect(request.headers["User-Agent"]).to eq("Claude-User")
     end
 

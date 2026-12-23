@@ -6,7 +6,7 @@ redirect, HSTS (a year or more, includeSubDomains and preload) and TLS
 versions; host authorization on the Heroku hostname; the OAuth metadata
 (issuer, endpoints, PKCE S256 only, code flow only); the MCP endpoint (401
 without a valid token, also at /mcp/ and with a lower-case `bearer` scheme;
-400 for a token in the query string; 413 for a body over 1 MB; no
+400 for a token in the query string; 413 for a body over the cap; no
 credentialed CORS); the OAuth authorize, token and revoke endpoints; browser
 security headers and cookie flags; exposed files and debug routes; and the
 Rack::Attack throttles on client registration and the SSO callback.
@@ -22,6 +22,12 @@ checks that an unregistered redirect URI is never followed.
 
 Each target is a domain, optionally followed by `=<heroku app>`; with an app
 the Heroku CLI looks up its herokuapp.com address, which must refuse with 403.
+
+The body test sends 10% more than the host's cap on POST /mcp, which is the
+engine's 1 MB default unless `--max-body DOMAIN=MB` says otherwise (for a
+host that raises `mcp_max_body_bytes`, such as xero's 6 MB):
+
+  script/security-check --max-body xero-mcp.fws.io=6 xero-mcp.fws.io=xero-mcp-rails-eu
 
 Everything is read-only except the throttle checks (skip them with
 --skip-throttles):
@@ -175,10 +181,12 @@ def check_host(domain, app, opts):
     add("token in query string refused with 400", s == 400, str(s))
     s, _, _, _ = request(domain, "GET", "/mcp", headers=bogus)
     add("GET /mcp not served", s in (401, 404, 405), str(s))
-    big = b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"' + b"a" * 1_100_000 + b'"}}'
+    cap_mb = (getattr(opts, "max_body", None) or {}).get(domain, 1)
+    pad = int(cap_mb * 1.1 * 1024 * 1024)
+    big = b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"' + b"a" * pad + b'"}}'
     s, _, _, _ = request(domain, "POST", "/mcp", body=big, headers={"Content-Type": "application/json", **bogus},
-                         timeout=40)
-    add("1.1 MB body refused with 413", s == 413, str(s))
+                         timeout=40 + int(cap_mb * 5))
+    add(f"{cap_mb * 1.1:g} MB body refused with 413", s == 413, str(s))
     s, h, _, _ = request(domain, "OPTIONS", "/mcp",
                          headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
     acao, acac = h.get("access-control-allow-origin"), h.get("access-control-allow-credentials")
@@ -264,6 +272,17 @@ def parse_target(text):
     return domain.strip().lower(), (app.strip() or None)
 
 
+def parse_max_body(text):
+    domain, _, mb = text.partition("=")
+    try:
+        value = float(mb.strip().upper().removesuffix("MB"))
+    except ValueError:
+        value = 0
+    if not domain.strip() or value <= 0:
+        raise argparse.ArgumentTypeError(f"expected DOMAIN=MB, such as xero-mcp.fws.io=6, got {text!r}")
+    return domain.strip().lower(), value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Black-box security check of live rails_mcp hosts.",
@@ -272,9 +291,12 @@ def main(argv=None):
     parser.add_argument("--skip-throttles", action="store_true",
                         help="don't test the registration and SSO callback throttles (the only checks that write)")
     parser.add_argument("--callback-path", default="/groundwork/callback", help="SSO callback path")
+    parser.add_argument("--max-body", action="append", type=parse_max_body, default=[], metavar="DOMAIN=MB",
+                        help="the host's POST /mcp body cap in MB, when it isn't the engine's 1 MB default; repeatable")
     parser.add_argument("--json", metavar="PATH", help="also write every result to PATH as JSON")
     opts = parser.parse_args(argv)
 
+    opts.max_body = dict(opts.max_body)
     targets = [parse_target(t) for t in opts.targets]
     with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
         futures = [pool.submit(check_host, domain, app, opts) for domain, app in targets]

@@ -46,7 +46,7 @@ The generated app includes a `CLAUDE.md`, so every Claude Code session in it sta
 ```sh
 # In your fresh Rails app's Gemfile, pinned to the latest release tag
 # (https://github.com/FutureWorkshops/rails-mcp/releases):
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.2"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.1.0"
 
 bundle install
 bin/rails generate rails_mcp:install Gmail
@@ -237,7 +237,7 @@ git push heroku main
 
 ### Schedule the daily housekeeping
 
-The engine records every tool call and every sign-in attempt (README, **Usage analytics** and **Sign-in history**). `bin/rails rails_mcp:daily` sends the daily tool-call counts to Groundwork (`/analytics/mcp`) and deletes tool calls and sign-in history older than 90 days. Without it nothing is ever deleted, and the terms promise 90 days. Run it from Heroku Scheduler, because `config/recurring.yml` only runs where Solid Queue does:
+The engine records every tool call and every sign-in attempt (README, **Usage analytics** and **Sign-in history**). `bin/rails rails_mcp:daily` sends the daily tool-call counts to Groundwork (`/analytics/mcp`), removes people who have left Groundwork (their tokens, connections, email address and name; README, **Daily leaver check**), and deletes tool calls and sign-in history older than 90 days. Without it nothing is ever deleted, and the terms promise 90 days. Run it from Heroku Scheduler, because `config/recurring.yml` only runs where Solid Queue does:
 
 ```sh
 "$(bundle show rails_mcp)/script/heroku-schedule-daily" <provider>-mcp-rails --dry-run

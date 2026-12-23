@@ -18,7 +18,7 @@ To add the engine to an app you've already created, use the install generator di
 ```sh
 # In a fresh Rails app, after adding the engine to the Gemfile pinned to a
 # release tag (see Versioning):
-#   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.2"
+#   gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.1.0"
 bundle install
 bin/rails generate rails_mcp:install <Provider>
 ```
@@ -49,7 +49,7 @@ Hosts pin the engine **by tag**, never by branch:
 
 ```ruby
 # Gemfile
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.2"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.1.0"
 ```
 
 `branch: "main"` (or no ref at all) means whatever was last merged reaches production on the host's next `bundle update`, unreviewed by the host and with no record of which engine a deploy ran. A tag makes each engine upgrade a deliberate, reviewable Gemfile change in the host. To upgrade, read the CHANGELOG entries between your tag and the new one, follow any "Upgrading" steps, bump the tag and run `bundle update rails_mcp`.
@@ -60,7 +60,7 @@ Releasing: merge the release PR (it bumps `lib/rails_mcp/version.rb` and `RAILS_
 
 ```ruby
 # Gemfile (pin to a release tag, see Versioning)
-gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.0.2"
+gem "rails_mcp", git: "https://github.com/FutureWorkshops/rails-mcp.git", tag: "v2.1.0"
 
 # config/routes.rb
 mount RailsMcp::Engine => "/"
@@ -130,11 +130,21 @@ Set it to `->(user) { GroundworkOauthController.identity_status(user) }`. That c
 | Inactive (deleted, a member of nothing, or 404 with Groundwork's own JSON answer, `{"sub": "...", "active": false}`: no record of the user authorising this app) | Refuses, revokes every token and grant the user holds, signs them out, and calls `config.on_user_deactivated`. |
 | No usable answer (timeout, 401, 5xx, or a 404 without Groundwork's JSON answer, such as an empty or HTML body) | Fails closed: the refresh gets 503 `temporarily_unavailable` with the refresh token left intact, so the client can retry; the consent screen says to try again in a few minutes. Logged as a warning and reported through `Rails.error` (`RailsMcp::IdentityUnavailable`). At sign-in alone it is let through, since the person has just authenticated at the IdP. |
 
-`config.on_user_deactivated = ->(user) { user.connections.destroy_all }` deletes the leaver's stored upstream tokens (Google, Xero, Basecamp and so on). The engine never deletes them on its own. Revoke at the provider too in the hook if the provider supports it. A failing hook is reported and never stops the revocation.
+`config.on_user_deactivated = ->(user) { user.connections.destroy_all }` deletes the leaver's stored upstream tokens (Google, Xero, Basecamp and so on). At sign-in, refresh and consent the engine leaves that to the hook; the daily leaver check (below) also deletes the user's connections itself. Revoke at the provider too in the hook if the provider supports it. A failing hook is reported and never stops the revocation.
 
 A 404 only counts as a leaver when its body is Groundwork's JSON answer with `"active": false`. Any other 404 (a wrong `groundwork.base_url`, a renamed route, Heroku's "no such app" page during a domain move) fails closed like a timeout, so a misconfiguration never revokes everyone's tokens or deletes their connections. Until Groundwork answers its 404 with that JSON, a user deleted from Groundwork is refused (503 on refresh) rather than cleaned up; `bin/rails rails_mcp:revoke_user[email]` cleans up by hand.
 
 Hosts that return a bare `:active` / `:inactive` / `:unknown` from their own `identity_status` still work; an `IdentityStanding` compares equal to its status symbol.
+
+**Daily leaver check (since 2.1.0).** The checks above only catch a leaver who comes back. Someone who leaves and never opens Claude again would keep their name, email address and stored provider tokens here indefinitely, which the privacy policies rule out. So the daily housekeeping (`bin/rails rails_mcp:daily`, see **Usage analytics**) also asks the identity provider about every user not yet removed, up to `config.leaver_check_limit` (1,000) a run, oldest first (`RailsMcp::LeaverCheck`):
+
+| Answer | What happens |
+|---|---|
+| Active | Role and account brought up to date, as on refresh. |
+| Inactive | Every token revoked, `on_user_deactivated` run, the user's connections deleted, and their email address and name replaced (`user-<id>@removed.invalid`, no name). The row and its Groundwork id stay, so tool-call and sign-in records keep their user, and a person who comes back is matched on sign-in and gets their details back. |
+| Unknown | Nothing changes, and tomorrow's run asks again. One `RailsMcp::IdentityUnavailable` warning a run is reported, not one per user. |
+
+A brake stops a misbehaving identity provider from wiping a host: if one run finds more leavers than `config.leaver_check_max_removals` (10), it removes none and reports `RailsMcp::LeaverCheck::TooManyLeavers`. Check Groundwork, then run the job once with a higher limit if they really have gone. `config.check_leavers_daily = false` switches the check off; it does nothing without `identity_status`.
 
 **Session lifetime.** The browser session the engine signs people in with lasts at most `config.session_lifetime` (default 12 hours; nil disables), measured from SSO sign-in. After that, or for a cookie from before 1.0 with no sign-in stamp, the session is reset and the person signs in through the IdP again. This is what stops a leaver's old cookie minting fresh tokens at `/oauth/authorize`. In the host's Doorkeeper initializer, `resource_owner_authenticator { RailsMcp::Authentication.resource_owner(self) }` resolves the user the same way (the base controller enforces the lifetime even for hosts that haven't switched).
 
@@ -160,9 +170,10 @@ Every `tools/call` for a known tool is recorded in `mcp_tool_calls` (`RailsMcp::
 
 **Never the arguments or the result.** Unknown tool names aren't recorded, since they are whatever the client sent. A failed write is reported through `Rails.error` and never fails the call. `config.record_tool_calls = false` switches recording off.
 
-`RailsMcp::UsageReportJob` runs daily. It does two things:
+`RailsMcp::UsageReportJob` runs daily. It does three things:
 
 - Sends Groundwork the counts for today and the three days before. These go to `POST /oauth/mcp_usage` with the client's credentials, the same as the standing check, through `config.usage_reporter = -> { GroundworkOauthController.report_usage }`.
+- Removes users who have left the identity provider (since 2.1.0; see **Daily leaver check**).
 - Deletes rows older than `config.tool_call_retention` (90 days).
 
 People go as their Groundwork id and organisations as the mirrored Groundwork account id, never email. Groundwork replaces the days a report covers, so a resend never double counts and a missed run is caught up the next day. The figures appear on Groundwork's `/analytics/mcp`.
@@ -220,6 +231,7 @@ The engine handles the protocol-level security; the host owns the runtime enviro
 | Dynamic client registration validation | Redirect URIs must be Claude's callbacks, http loopback or an allowed https host; userinfo and fragments refused; at most 5 URIs of 2,048 chars; non-object bodies get 400. Caps `client_name` at 100 chars. | `app/controllers/rails_mcp/oauth/clients_controller.rb`, `lib/rails_mcp/redirect_uris.rb` |
 | Authorize-time checks | Re-checks a public client's redirect URI, and the user's standing at the IdP, before Doorkeeper's consent screen. | `app/controllers/rails_mcp/oauth_base_controller.rb` |
 | Standing on refresh | Role and account re-mirrored, leavers revoked, fail closed when the IdP can't answer. | `lib/rails_mcp/refresh_token_policy.rb`, `lib/rails_mcp/identity_check.rb` |
+| Daily leaver check | Every user's standing checked daily; leavers' tokens revoked, connections deleted and email and name replaced, with a brake on mass removal. | `lib/rails_mcp/leaver_check.rb`, `app/jobs/rails_mcp/usage_report_job.rb` |
 | One-time refresh tokens | A refresh revokes the old refresh token under a row lock; a second use, or the loser of two at once, is refused and revokes the user's tokens for that client. See **Refresh tokens**. | `lib/rails_mcp/refresh_token_policy.rb`, `db/migrate/20261216100000_remove_previous_refresh_token_from_oauth_access_tokens.rb` |
 | Session lifetime | Engine browser sessions expire after `session_lifetime` (12 hours). | `app/controllers/concerns/rails_mcp/authentication.rb` |
 | MCP body and token handling | Body not parsed before auth, 1 MB cap, no tokens in the query string. | `app/controllers/rails_mcp/mcp_controller.rb` |
@@ -253,7 +265,7 @@ Defaults (override by passing kwargs to `apply!`):
 
 Every throttle matches the path with repeated and trailing slashes removed, since Rails routes `/mcp/` and `//mcp` to the same action as `/mcp`. The per-token key is a SHA-256 digest of the bearer token, read whatever the case of the `Bearer` scheme, as Doorkeeper does.
 
-**Error monitoring:** the engine itself doesn't ship an error reporter, but since 1.6.0 the install generator adds `gem "sentry-rails"` and writes `config/initializers/sentry.rb`. It does nothing until `SENTRY_DSN` is set. When it is, it sends errors only (no performance tracing, profiling, logs, metrics, session tracking or breadcrumbs), no default PII and no local variables, drops request bodies, cookies, query strings and the `Authorization` and `Cookie` headers from every event, redacts credentials and filtered parameters from messages, extra data and contexts, and (since 2.0.2) replaces email addresses there and in the request URL with `[email]`. That matches what the FW privacy policies promise Sentry receives, so change the policy in the same commit as anything that loosens it. Since 2.0.1 the generator also writes `spec/initializers/sentry_spec.rb`, which holds the initializer to this. Older hosts should copy both from `lib/generators/rails_mcp/install/templates/`. Whatever reporter a host uses, scrub bearer tokens and other secrets so request data and breadcrumbs don't leak credentials.
+**Error monitoring:** the engine itself doesn't ship an error reporter, but since 1.6.0 the install generator adds `gem "sentry-rails"` and writes `config/initializers/sentry.rb`. It does nothing until `SENTRY_DSN` is set. When it is, it sends errors only (no performance tracing, profiling, logs, metrics, session tracking or breadcrumbs), no default PII and no local variables, drops request bodies, cookies and query strings from every event, keeps only the `Accept`, `Content-Length`, `Content-Type`, `Host`, `User-Agent` and `X-Request-Id` request headers (since 2.1.0; before it only `Authorization` and `Cookie` were dropped, so `Referer` carried the previous page's query string), redacts credentials and filtered parameters from messages, extra data and contexts, and (since 2.0.2) replaces email addresses there and in the request URL with `[email]`. That matches what the FW privacy policies promise Sentry receives, so change the policy in the same commit as anything that loosens it. Since 2.0.1 the generator also writes `spec/initializers/sentry_spec.rb`, which holds the initializer to this. Older hosts should copy both from `lib/generators/rails_mcp/install/templates/`. Whatever reporter a host uses, scrub bearer tokens and other secrets so request data and breadcrumbs don't leak credentials.
 
 Tool failures reach the reporter through `Rails.error`: a tool that raises still answers the client with `isError: true` and HTTP 200, so the engine reports any failure that `tool_error_handler` doesn't map (returns nil for), with the tool's name and never its arguments or result. `ArgumentError`, which tools use for the caller's bad input, is only logged. Errors the handler maps aren't reported by the engine, so a handler that wants one in Sentry reports it itself, which is also how to keep a sensitive exception message out: report a scrubbed stand-in. `config.report_tool_errors = false` turns the engine's reporting off.
 
@@ -273,7 +285,7 @@ These are environment- or identity-provider-specific, so they have to live in th
 | 8 | **Doorkeeper `force_ssl_in_redirect_uri`.** `{ \|uri\| RailsMcp::RedirectUris.force_ssl?(uri) }`: https in production except loopback, where Claude Code listens. If you ever introduce a staging environment with `RAILS_ENV` != `production`, switch to an explicit rule so staging doesn't accept plain-`http://` redirect URIs. | host `config/initializers/doorkeeper.rb` |
 | 8a | **Doorkeeper `access_token_methods :from_bearer_authorization`**, so no Doorkeeper-protected endpoint accepts a token in the URL. | host `config/initializers/doorkeeper.rb` |
 | 9 | **Rate limit middleware** (Rack::Attack) — see *Opt-in helpers* above. | host `config/application.rb` + initializer |
-| 10 | **Error monitoring.** Set `SENTRY_DSN`: the generator adds `gem "sentry-rails"` and an errors-only, scrubbing `config/initializers/sentry.rb` (with `spec/initializers/sentry_spec.rb`) that does nothing without it. Hosts generated before 2.0.2 copy both from the generator templates. The engine ships no reporter. | host `Gemfile` + initializer, `SENTRY_DSN` |
+| 10 | **Error monitoring.** Set `SENTRY_DSN`: the generator adds `gem "sentry-rails"` and an errors-only, scrubbing `config/initializers/sentry.rb` (with `spec/initializers/sentry_spec.rb`) that does nothing without it. Hosts generated before 2.1.0 copy both from the generator templates. The engine ships no reporter. | host `Gemfile` + initializer, `SENTRY_DSN` |
 | 11 | **Identity-provider OAuth state validation.** Generate `SecureRandom.hex(16)` (or larger) into `session[:<provider>_oauth_state]` on `/connect`, compare on callback (and `session.delete` the key — single use). | host `app/controllers/<provider>_oauth_controller.rb` |
 | 12 | **Token refresh locking on the host's connection model.** Wrap the refresh attempt in `connection.with_lock` so concurrent MCP requests don't both hit the identity provider's token endpoint. | host `app/services/<provider>_client_service.rb` |
 | 13 | **Production credentials key not in git.** `config/master.key` and `config/credentials/production.key` must be `.gitignore`d. Active Record encryption keys live in the credentials file, not committed. | host `.gitignore` + `config/credentials/` |
@@ -285,7 +297,7 @@ These are environment- or identity-provider-specific, so they have to live in th
 - the https redirect, TLS, and HSTS for at least a year with `includeSubDomains` and `preload` (host row 6)
 - that the herokuapp.com address refuses with 403
 - the OAuth metadata, the authorize, token and revoke endpoints, and that only PKCE S256 and the code flow are offered
-- that `/mcp` answers 401 without a valid token (also at `/mcp/` and with a lower-case `bearer` scheme), 400 for a token in the query string and 413 for a body over 1 MB
+- that `/mcp` answers 401 without a valid token (also at `/mcp/` and with a lower-case `bearer` scheme), 400 for a token in the query string and 413 for a body over the host's cap (1 MB unless `--max-body domain=MB` gives another, as for xero's 6 MB)
 - CORS, security headers and cookie flags
 - that debug routes and files such as `.env` and `master.key` aren't exposed
 - the registration and SSO callback throttles, alternating each path with and without a trailing slash, so a throttle that only matches one spelling fails
@@ -316,7 +328,7 @@ Required environment variables for a host using this engine on Heroku:
 - `APP_HOST` — public hostname (required by mailer + DNS rebinding protection; the host's `production.rb` calls `ENV.fetch("APP_HOST")` and will fail boot if missing)
 - `DATABASE_URL` — provided by the Heroku Postgres add-on
 - `SOLID_QUEUE_IN_PUMA=true` — run jobs inside the web dyno (or split out a worker dyno)
-- **Heroku Scheduler** running `bin/rails rails_mcp:daily` daily (`script/heroku-schedule-daily <app>`). Needed unless Solid Queue runs, since `config/recurring.yml` does nothing without a worker. Without it the usage report is never sent and tool calls and sign-in history are never purged. See **Usage analytics** and **Sign-in history**.
+- **Heroku Scheduler** running `bin/rails rails_mcp:daily` daily (`script/heroku-schedule-daily <app>`). Needed unless Solid Queue runs, since `config/recurring.yml` does nothing without a worker. Without it the usage report is never sent, leavers are never removed, and tool calls and sign-in history are never purged. See **Usage analytics** and **Sign-in history**.
 - `SENTRY_DSN`: the generated Sentry initializer does nothing until it is set, so tool failures reach no one without it
 - **After the first deploy**, run `script/security-check <domain>=<app>` (see **Checking a live host**).
 
