@@ -357,14 +357,14 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
       "request.data         = nil",
       "request.cookies      = nil",
       "request.query_string = nil",
-      "authorization|cookie",
+      "%w[accept content-length content-type host user-agent x-request-id]",
       '"[email]"'
     expect(body).not_to include(":active_support_logger", ":http_logger", "traces_sample_rate   =")
     expect_ruby_parses "config/initializers/sentry.rb"
 
     expect_file "spec/initializers/sentry_spec.rb",
       "sends errors only: no tracing, profiling, logs, metrics or sessions",
-      "drops request bodies, cookies, query strings, auth headers and IP addresses",
+      "drops request bodies, cookies, query strings, auth and referer headers and IP addresses",
       "replaces email addresses with [email]"
     expect_ruby_parses "spec/initializers/sentry_spec.rb"
   end
@@ -409,7 +409,8 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
 
     request = Struct.new(:data, :cookies, :query_string, :headers, :url).new(
       { "a" => 1 }, { "_session" => "x" }, "code=x",
-      { "Authorization" => "Bearer t", "Cookie" => "s=1", "X-Other-Cookie" => "c", "Accept" => "*/*" },
+      { "Authorization" => "Bearer t", "Cookie" => "s=1", "X-Other-Cookie" => "c", "Accept" => "*/*",
+        "Referer" => "https://mcp.example.com/oauth/authorize?state=s", "User-Agent" => "Claude-User" },
       "https://mcp.example.com/people/jo@example.com"
     )
     exception = Struct.new(:value).new("failed for jo.bloggs+x@example.co.uk: Authorization: Basic dXNlcjpwYXNz")
@@ -421,7 +422,8 @@ RSpec.describe RailsMcp::Generators::InstallGenerator, type: :generator do
     )
     expect(config.before_send.call(event, {})).to be(event)
     expect(request.to_h).to eq(
-      data: nil, cookies: nil, query_string: nil, headers: { "Accept" => "*/*" }, url: "https://mcp.example.com/people/[email]"
+      data: nil, cookies: nil, query_string: nil, headers: { "Accept" => "*/*", "User-Agent" => "Claude-User" },
+      url: "https://mcp.example.com/people/[email]"
     )
     expect(event.message).to eq("Bearer [Filtered] from [email]")
     expect(exception.value).to eq("failed for [email]: Authorization: Basic [Filtered]")

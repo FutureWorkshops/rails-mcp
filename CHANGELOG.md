@@ -2,6 +2,28 @@
 
 All notable changes to the `rails_mcp` engine. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the engine uses [Semantic Versioning](https://semver.org): see README, **Versioning**. Hosts pin a release tag (`tag: "vX.Y.Z"`), never `branch: "main"`.
 
+## [2.1.0] - 2026-12-23
+
+Backward compatible: hosts upgrade by bumping the tag, and nothing in their config has to change. The daily job does more from the first run after the upgrade, so read **Changed**. Fixes SS-2, SS-13 and SS-14 from the 2026-12-22 security sweep.
+
+### Security
+- **Daily leaver check (SS-2).** Until now the engine only noticed someone had left Groundwork when they next refreshed a token, opened a consent screen or signed in, so a leaver who never came back kept their name, email address and encrypted provider tokens here indefinitely. That contradicts the FW privacy policies, which keep them only while the Groundwork account is active. `RailsMcp::UsageReportJob` (`bin/rails rails_mcp:daily`) now asks the identity provider about every user not yet removed (`RailsMcp::LeaverCheck`), and for each leaver revokes every token, runs `on_user_deactivated`, deletes their connections and replaces their email address and name (`user-<id>@removed.invalid`, no name). The row and its Groundwork id stay, so tool-call and sign-in records keep their user and a returning person is matched on sign-in. Users the identity provider can't confirm are left alone, with one warning a run. If a run finds more leavers than `leaver_check_max_removals` (10), it removes none and reports `RailsMcp::LeaverCheck::TooManyLeavers`, so an identity provider that wrongly says everyone has gone can't wipe a host.
+- **Sentry template keeps only safe headers (SS-13).** The generated `config/initializers/sentry.rb` used to drop only `Authorization` and `Cookie`, so `Referer` (with the OAuth authorize query string: client id, redirect URI, state) and `Origin` reached Sentry, though the privacy pages say requests go "without their query string". It now keeps only `Accept`, `Content-Length`, `Content-Type`, `Host`, `User-Agent` and `X-Request-Id`. The generated spec checks `Referer` and `Origin` are gone.
+
+### Added
+- Configuration: `check_leavers_daily` (default true), `leaver_check_limit` (1,000 users a run), `leaver_check_max_removals` (10).
+- `script/security-check --max-body DOMAIN=MB` for a host that raises `mcp_max_body_bytes` (SS-14). The body test sends 10% over that cap, so xero (6 MB) no longer fails it on every run.
+
+### Changed
+- `rails_mcp:daily` now runs the leaver check between the usage report and the purges. A failed check is reported through `Rails.error` and the purges still run. It sends one request a user to Groundwork's `POST /oauth/user_status` each day.
+- The `/security-sweep` skill lists the commands that print secret values (`heroku releases:info`, plain `heroku config`, `heroku config:get`, `heroku run env`, credentials commands) and forbids them, for itself and its subagents. The 2026-12-22 sweep printed one host's database URL and master key with `heroku releases:info`. It also passes `--max-body` for hosts with a larger cap.
+
+### Upgrading
+Nothing is required.
+- Bump the tag. The first daily run after deploying asks Groundwork about every user and removes those who have left. To see who that would be first, run `bin/rails runner 'p RailsMcp::LeaverCheck.not_removed.map { |u| [u.id, RailsMcp::IdentityCheck.standing_for(u)&.status] }'` in a one-off dyno, which only reads.
+- Copy `config/initializers/sentry.rb` and the changed example in `spec/initializers/sentry_spec.rb` from `lib/generators/rails_mcp/install/templates/` (the `headers` list and the `request.headers` line).
+- A host whose `on_user_deactivated` deletes more than `user.connections` keeps doing so; the check calls it before deleting connections.
+
 ## [2.0.2] - 2026-12-18
 
 Backward compatible: nothing in the engine changes, and hosts upgrade by bumping the tag.

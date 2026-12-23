@@ -1,5 +1,5 @@
 # Sentry error reporting: the rails_mcp standard (the engine's generator
-# template). Hosts generated before 2.0.2 should copy this file.
+# template). Hosts generated before 2.1.0 should copy this file.
 #
 # Initialised only when SENTRY_DSN is set, so development, test and an app
 # without a Sentry project stay quiet. sentry-rails subscribes to Rails.error,
@@ -14,10 +14,12 @@
 #     or session tracking. The before_send_* hooks drop any of them that get
 #     switched on by mistake.
 #   - no default PII: no user identity, IP address or IP-carrying headers.
-#   - before_send drops request bodies, cookies, query strings and the
-#     Authorization and Cookie headers, and redacts credentials and filtered
-#     parameters (config.filter_parameters) from messages, exception
-#     messages, extra data and contexts.
+#   - before_send drops request bodies, cookies and query strings, keeps
+#     only the request headers in `headers` below (so no Authorization,
+#     Cookie, or Referer, which carries the previous page's query string),
+#     and redacts credentials and filtered parameters
+#     (config.filter_parameters) from messages, exception messages, extra
+#     data and contexts.
 #   - no email addresses: provider APIs put them in error messages ("no
 #     mailbox for jo@example.com"), so before_send replaces any it finds in
 #     messages, exception messages, the request URL, extra data and contexts
@@ -52,6 +54,7 @@ if ENV["SENTRY_DSN"].present?
     parameter_filter = ActiveSupport::ParameterFilter.new(Rails.application.config.filter_parameters)
     credential       = %r{\b(Basic|Bearer)\s+[A-Za-z0-9+/=._~-]+}i
     email            = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/
+    headers          = %w[accept content-length content-type host user-agent x-request-id].freeze
     redact           = lambda do |value|
       case value
       when String then value.gsub(credential, '\1 [Filtered]').gsub(email, "[email]")
@@ -66,7 +69,7 @@ if ENV["SENTRY_DSN"].present?
         request.data         = nil
         request.cookies      = nil
         request.query_string = nil
-        request.headers      = (request.headers || {}).reject { |key, _| key.to_s.match?(/authorization|cookie/i) }
+        request.headers      = (request.headers || {}).select { |key, _| headers.include?(key.to_s.downcase) }
         request.url          = redact.(request.url)
       end
       event.message  = redact.(event.message)

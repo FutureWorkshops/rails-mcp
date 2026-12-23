@@ -8,7 +8,8 @@ module RailsMcp
                 :trusted_redirect_hosts, :refresh_token_idle_days, :identity_status,
                 :allowed_redirect_hosts, :session_lifetime, :on_user_deactivated,
                 :mcp_max_body_bytes, :record_tool_calls, :usage_reporter, :tool_call_retention,
-                :report_tool_errors, :record_login_activity, :trust_forwarded_header
+                :report_tool_errors, :record_login_activity, :trust_forwarded_header,
+                :check_leavers_daily, :leaver_check_limit, :leaver_check_max_removals
 
     # Whether Rack may take the client's address, scheme and host from the
     # RFC 7239 Forwarded header. Off by default: Heroku's router sets
@@ -56,6 +57,26 @@ module RailsMcp
     # How long RailsMcp::ToolCall rows are kept.
     def tool_call_retention
       @tool_call_retention || 90.days
+    end
+
+    # Whether the daily job (RailsMcp::UsageReportJob, `rails_mcp:daily`) asks
+    # the identity provider about every user and removes those who have left
+    # (RailsMcp::LeaverCheck). On by default; needs identity_status.
+    def check_leavers_daily
+      defined?(@check_leavers_daily) ? @check_leavers_daily : true
+    end
+
+    # The most users the daily leaver check asks about in one run, oldest
+    # first. Each is one request to the identity provider.
+    def leaver_check_limit
+      @leaver_check_limit || 1_000
+    end
+
+    # The most leavers one daily run will remove. Finding more removes none
+    # and reports RailsMcp::LeaverCheck::TooManyLeavers, in case the identity
+    # provider is wrongly saying everyone has gone.
+    def leaver_check_max_removals
+      @leaver_check_max_removals || 10
     end
 
     def server_name

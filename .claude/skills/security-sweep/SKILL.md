@@ -30,6 +30,21 @@ The sweep has two halves with a hard gate between them:
 Never print secret values anywhere: not in chat, the report, commits or PR
 bodies. Show only names, prefixes and whether something is set.
 
+Some commands print secret values as a side effect, and their output lands in
+the session transcript whatever happens next. Never run them, and never let a
+subagent run them:
+- `heroku releases:info` (it lists the release's config vars with values;
+  use `heroku releases` and `heroku releases:output` instead);
+- `heroku config` without `--json | jq 'keys'`, and `heroku config:get`;
+- `heroku run env`, `heroku run printenv`, or anything else that dumps the
+  environment;
+- `bin/rails credentials:show`, `credentials:edit`, or a `git diff` of a
+  credentials file with a decrypting textconv;
+- `heroku pg:credentials:url` and `heroku pg:psql` with a query that
+  returns a secret column.
+If a value is printed anyway, say so at once, name the secret (never the
+value), and put its rotation at the top of the plan.
+
 ## Arguments
 
 - `$1`: the GitHub owner (user or organisation) whose repos to sweep. If it's
@@ -156,8 +171,9 @@ first: they are the security contract every host relies on.
 
 With more than two hosts, audit them in parallel: one subagent per host,
 launched in a single message. Give each one this brief, filled in, and tell
-it the audit is strictly read-only and that it must never print secret
-values:
+it the audit is strictly read-only, that it must never print secret values,
+and the commands it must never run (the list above, copied into the
+brief):
 
 > Audit the rails_mcp host app at `<path>` (`<owner/repo>`, commit
 > `<sha>`), deployed as `<domain>=<app>`. The engine is at `<ENGINE_DIR>`;
@@ -227,8 +243,9 @@ The checklist, for each host:
 
 1. **Live check.** Run `script/security-check` from `ENGINE_DIR` against
    every confirmed deployment in one call, with `--skip-throttles` unless the
-   user agreed otherwise in Phase 0. Every FAIL is a finding; list warnings
-   too.
+   user agreed otherwise in Phase 0. Pass `--max-body domain=MB` for each
+   host whose `mcp_max_body_bytes` isn't the 1 MB default (xero sets 6 MB).
+   Every FAIL is a finding; list warnings too.
 
 2. **Report.** Write `tmp/security-sweep/<YYYY-MM-DD>/REPORT.md` in
    `ENGINE_DIR` (`tmp/` is gitignored, so the report never gets committed).

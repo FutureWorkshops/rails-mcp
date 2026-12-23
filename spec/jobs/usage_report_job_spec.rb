@@ -30,6 +30,26 @@ RSpec.describe RailsMcp::UsageReportJob do
     expect(RailsMcp::ToolCall.count).to eq(0)
   end
 
+  it "removes users who have left the identity provider" do
+    RailsMcp.configure { |c| c.identity_status = ->(_user) { :inactive } }
+    user
+
+    described_class.perform_now
+
+    expect(user.reload.email).to eq("user-#{user.id}@removed.invalid")
+  end
+
+  it "reports a failed leaver check and still purges" do
+    RailsMcp.configure { |c| c.identity_status = ->(_user) { :active } }
+    allow(RailsMcp::LeaverCheck).to receive(:run).and_raise(ActiveRecord::ConnectionTimeoutError)
+    call_at(91.days.ago)
+    expect(Rails.error).to receive(:report).with(an_instance_of(ActiveRecord::ConnectionTimeoutError), hash_including(handled: true))
+
+    expect(described_class.perform_now).to eq(:skipped)
+
+    expect(RailsMcp::ToolCall.count).to eq(0)
+  end
+
   it "only purges when no reporter is configured" do
     call_at(91.days.ago)
     expect { expect(described_class.perform_now).to eq(:skipped) }.to change(RailsMcp::ToolCall, :count).from(1).to(0)
