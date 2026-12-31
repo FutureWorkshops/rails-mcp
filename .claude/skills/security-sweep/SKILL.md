@@ -38,8 +38,11 @@ subagent run them:
 - `heroku config` without `--json | jq 'keys'`, and `heroku config:get`;
 - `heroku run env`, `heroku run printenv`, or anything else that dumps the
   environment;
-- `bin/rails credentials:show`, `credentials:edit`, or a `git diff` of a
-  credentials file with a decrypting textconv;
+- `bin/rails credentials:show` or `credentials:edit`;
+- `git log -p`, `git show` or `git diff` in a host repo without
+  `--no-textconv --no-ext-diff`: Rails apps set a `rails_credentials`
+  textconv that decrypts credentials files into the diff whenever the key
+  is present (two audits on 2026-12-30 triggered it by accident);
 - `heroku pg:credentials:url` and `heroku pg:psql` with a query that
   returns a secret column.
 If a value is printed anyway, say so at once, name the secret (never the

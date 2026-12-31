@@ -2,6 +2,14 @@
 
 All notable changes to the `rails_mcp` engine. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the engine uses [Semantic Versioning](https://semver.org): see README, **Versioning**. Hosts pin a release tag (`tag: "vX.Y.Z"`), never `branch: "main"`.
 
+## [Unreleased]
+
+### Security
+- Development dependencies: nokogiri 1.20.0 (GHSA-gqcm-cgjr-rj43, GHSA-6hw9-9f4r-6qjx, GHSA-m2m9-x8hc-cr69) and rdoc 8.2.0 (GHSA-f2h7-gh53-jh39, GHSA-r7hm-9qmr-qfh4), plus patch and minor updates. These change only the engine's own lockfile, so hosts aren't affected: each host updates nokogiri in its own lockfile (2026-12-30 security sweep, SS-1).
+
+### Changed
+- The `/security-sweep` skill forbids `git log -p`, `git show` and `git diff` in host repos without `--no-textconv --no-ext-diff`, because the `rails_credentials` textconv decrypts credentials into the output when the key is present (SS-11).
+
 ## [2.1.0] - 2026-12-23
 
 Backward compatible: hosts upgrade by bumping the tag, and nothing in their config has to change. The daily job does more from the first run after the upgrade, so read **Changed**. Fixes SS-2, SS-13 and SS-14 from the 2026-12-22 security sweep.
